@@ -4,6 +4,10 @@ import numpy as np
 import matplotlib.pyplot as plt
 import seaborn as sns
 
+import ast
+import re
+import operator
+
 import warnings
 
 warnings.filterwarnings("ignore")
@@ -39,6 +43,9 @@ if "clean_issues" not in st.session_state:
 if "clean_summary" not in st.session_state:
     st.session_state.clean_summary = None
 
+if "calc_col_result" not in st.session_state:
+    st.session_state.calc_col_result = None
+
 
 # ============================================================
 # HELPER FUNCTIONS
@@ -46,8 +53,15 @@ if "clean_summary" not in st.session_state:
 
 def reset_cleaning_state():
 
+    """
+    Invalidates cleaning/derived results that no longer apply
+    once the working DataFrame changes (e.g. after an edit,
+    a delete, a rename, or a new calculated column).
+    """
+
     st.session_state.clean_issues = None
     st.session_state.clean_summary = None
+    st.session_state.calc_col_result = None
 
 
 def clean_missing_values(data, method):
@@ -787,6 +801,400 @@ def apply_cleaning_decisions(df, issues, decisions):
 
 
 # ============================================================
+# CALCULATED COLUMN FEATURE
+# (Safe, AST-based arithmetic formula evaluation)
+#
+# Formulas are never passed to eval()/exec(). Instead:
+#   1. Column names (which may contain spaces) are matched in
+#      the raw formula text and swapped for safe placeholder
+#      identifiers.
+#   2. The placeholder formula is parsed with Python's `ast`
+#      module.
+#   3. Every node in the parsed tree is checked against a
+#      strict whitelist (numbers, column placeholders, and the
+#      arithmetic operators + - * / % ** and unary +/-). Any
+#      function call, attribute access, subscript, comparison,
+#      boolean logic, or other construct is rejected before any
+#      evaluation happens.
+#   4. Only after validation does a small recursive evaluator
+#      walk the whitelisted tree and compute the result using
+#      pandas Series arithmetic.
+# This is the "ast whitelist" approach recommended for
+# evaluating untrusted arithmetic expressions, since it can't
+# execute arbitrary Python the way eval() can.
+# ============================================================
+
+_ALLOWED_BINOPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+}
+
+_ALLOWED_UNARYOPS = {
+    ast.USub: operator.neg,
+    ast.UAdd: operator.pos,
+}
+
+# ast.walk() also visits the operator symbol nodes themselves
+# (ast.Mult, ast.Add, ...), not just ast.BinOp/ast.UnaryOp, so
+# the whitelist must include them too.
+_ALLOWED_AST_NODES = (
+    ast.Expression,
+    ast.BinOp,
+    ast.UnaryOp,
+    ast.Name,
+    ast.Load,
+    ast.Constant,
+    tuple(_ALLOWED_BINOPS.keys())
+    + tuple(_ALLOWED_UNARYOPS.keys()),
+)
+
+
+def validate_calculated_column_name(name, existing_columns):
+
+    """
+    Validates a proposed name for a new calculated column.
+
+    Returns (is_valid, cleaned_name, error_message). When
+    is_valid is False, error_message explains why in
+    beginner-friendly terms.
+    """
+
+    cleaned_name = name.strip() if name else ""
+
+    if not cleaned_name:
+
+        return False, cleaned_name, (
+            "Please enter a name for the new column."
+        )
+
+    if cleaned_name in existing_columns:
+
+        return False, cleaned_name, (
+            f"A column named '{cleaned_name}' already exists. "
+            "Choose a different name, or rename/delete the "
+            "existing column first."
+        )
+
+    return True, cleaned_name, None
+
+
+def _find_referenced_columns(formula, available_columns):
+
+    """
+    Finds which existing columns are referenced in the formula
+    text and replaces each occurrence with a safe placeholder
+    identifier (e.g. '__col_0__') that ast can parse, even when
+    the column name itself contains spaces or punctuation.
+
+    Longer column names are matched first, so a column like
+    'Unit Price' is matched whole rather than being split into
+    'Unit' and 'Price' if both also happen to be column names.
+
+    Returns (placeholder_formula, column_map), where column_map
+    maps each placeholder back to the original column name.
+    """
+
+    column_map = {}
+    placeholder_formula = formula
+
+    sorted_columns = sorted(
+        available_columns, key=len, reverse=True
+    )
+
+    for index, column in enumerate(sorted_columns):
+
+        placeholder = f"__col_{index}__"
+
+        # Word-boundary-style match that also works for names
+        # containing spaces: the match must not be preceded or
+        # followed by another letter/digit/underscore.
+        pattern = (
+            r"(?<![A-Za-z0-9_])"
+            + re.escape(column)
+            + r"(?![A-Za-z0-9_])"
+        )
+
+        if re.search(pattern, placeholder_formula):
+
+            placeholder_formula = re.sub(
+                pattern, placeholder, placeholder_formula
+            )
+
+            column_map[placeholder] = column
+
+    return placeholder_formula, column_map
+
+
+def validate_formula(formula, available_columns):
+
+    """
+    Validates a formula string without evaluating it, using a
+    strict ast-node whitelist.
+
+    Returns (is_valid, error_message, parsed_ast, column_map).
+    On success, parsed_ast and column_map are ready to be
+    passed straight to the evaluator.
+    """
+
+    cleaned_formula = formula.strip() if formula else ""
+
+    if not cleaned_formula:
+        return False, "Please enter a formula.", None, None
+
+    placeholder_formula, column_map = _find_referenced_columns(
+        cleaned_formula, available_columns
+    )
+
+    if not column_map:
+
+        return False, (
+            "The formula doesn't reference any existing "
+            "column. Use the exact column names shown below, "
+            "e.g. 'Unit Price * Quantity'."
+        ), None, None
+
+    try:
+
+        parsed = ast.parse(placeholder_formula, mode="eval")
+
+    except SyntaxError:
+
+        return False, (
+            "The formula isn't valid. Check for typos, missing "
+            "operators, or unmatched parentheses."
+        ), None, None
+
+    for node in ast.walk(parsed):
+
+        if not isinstance(node, _ALLOWED_AST_NODES):
+
+            return False, (
+                "Only column names, numbers, and the operators "
+                "+ - * / % ** ( ) are allowed. Function calls, "
+                "attribute access, and other expressions are "
+                "not supported."
+            ), None, None
+
+        if (
+            isinstance(node, ast.BinOp)
+            and type(node.op) not in _ALLOWED_BINOPS
+        ):
+
+            return False, (
+                "Unsupported operator in formula. Supported "
+                "operators are + - * / % ** ()."
+            ), None, None
+
+        if (
+            isinstance(node, ast.UnaryOp)
+            and type(node.op) not in _ALLOWED_UNARYOPS
+        ):
+
+            return False, (
+                "Unsupported operator in formula. Supported "
+                "operators are + - * / % ** ()."
+            ), None, None
+
+        if isinstance(
+            node, ast.Constant
+        ) and not isinstance(node.value, (int, float)):
+
+            return False, (
+                "Only numeric constants are allowed in the "
+                "formula."
+            ), None, None
+
+        if (
+            isinstance(node, ast.Name)
+            and node.id not in column_map
+        ):
+
+            return False, (
+                f"'{node.id}' is not a recognized column name. "
+                "Check the spelling against the available "
+                "columns listed below."
+            ), None, None
+
+    return True, None, parsed, column_map
+
+
+def _eval_ast_node(node, series_map):
+
+    """
+    Recursively evaluates an already-whitelisted ast node using
+    pandas Series looked up from series_map. No user-supplied
+    text is ever passed to eval()/exec(); each operator here is
+    an explicit, hard-coded Python function.
+    """
+
+    if isinstance(node, ast.Expression):
+        return _eval_ast_node(node.body, series_map)
+
+    if isinstance(node, ast.Constant):
+        return node.value
+
+    if isinstance(node, ast.Name):
+        return series_map[node.id]
+
+    if isinstance(node, ast.BinOp):
+
+        left = _eval_ast_node(node.left, series_map)
+        right = _eval_ast_node(node.right, series_map)
+
+        op_func = _ALLOWED_BINOPS[type(node.op)]
+
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return op_func(left, right)
+
+    if isinstance(node, ast.UnaryOp):
+
+        operand = _eval_ast_node(node.operand, series_map)
+
+        op_func = _ALLOWED_UNARYOPS[type(node.op)]
+
+        return op_func(operand)
+
+    raise ValueError("Unsupported expression.")
+
+
+def evaluate_safe_formula(df, formula, available_columns):
+
+    """
+    Validates and safely evaluates a formula against df.
+
+    Returns (result_series, warnings, error_message). On
+    success, error_message is None. On failure, result_series
+    is None and error_message explains what went wrong.
+    """
+
+    is_valid, error_message, parsed, column_map = (
+        validate_formula(formula, available_columns)
+    )
+
+    if not is_valid:
+        return None, [], error_message
+
+    if len(df) == 0:
+        return pd.Series(dtype="float64"), [], None
+
+    warnings_list = []
+    series_map = {}
+
+    for placeholder, column in column_map.items():
+
+        original_series = df[column]
+
+        if pd.api.types.is_numeric_dtype(original_series):
+
+            numeric_series = original_series
+
+        else:
+
+            numeric_series = pd.to_numeric(
+                original_series, errors="coerce"
+            )
+
+            became_missing = (
+                numeric_series.isnull()
+                & original_series.notnull()
+            ).sum()
+
+            if became_missing > 0:
+
+                return None, [], (
+                    f"Column '{column}' contains non-numeric "
+                    "values, so it can't be used in a "
+                    "calculated column formula."
+                )
+
+        series_map[placeholder] = numeric_series
+
+    try:
+
+        result = _eval_ast_node(parsed, series_map)
+
+    except ZeroDivisionError:
+
+        return None, [], (
+            "The formula involves division or modulo by zero "
+            "and could not be evaluated."
+        )
+
+    except Exception as e:
+
+        return None, [], f"Could not evaluate the formula: {e}"
+
+    if not isinstance(result, pd.Series):
+
+        # The formula evaluated to a single constant (e.g. it
+        # only used literals) - broadcast it across all rows.
+        result = pd.Series(
+            [result] * len(df), index=df.index
+        )
+
+    inf_count = int(np.isinf(result).sum())
+
+    if inf_count > 0:
+
+        warnings_list.append(
+            f"{inf_count} row(s) involved division by zero and "
+            "were set to Inf/-Inf."
+        )
+
+    nan_count = int(result.isnull().sum())
+
+    if nan_count > 0:
+
+        warnings_list.append(
+            f"{nan_count} row(s) produced an undefined result "
+            "(e.g. missing input values or 0/0) and were set "
+            "to NaN."
+        )
+
+    return result, warnings_list, None
+
+
+def create_calculated_column(df, column_name, formula):
+
+    """
+    Validates the column name and formula, evaluates the
+    formula safely, and appends the result as a new column.
+
+    Returns (new_df, warnings, error). On success, error is
+    None and new_df is a copy of df with the new column
+    appended. On failure, new_df is None and error explains
+    what went wrong.
+    """
+
+    available_columns = df.columns.tolist()
+
+    is_name_valid, cleaned_name, name_error = (
+        validate_calculated_column_name(
+            column_name, available_columns
+        )
+    )
+
+    if not is_name_valid:
+        return None, [], name_error
+
+    result, warnings_list, formula_error = (
+        evaluate_safe_formula(df, formula, available_columns)
+    )
+
+    if formula_error:
+        return None, [], formula_error
+
+    new_df = df.copy()
+    new_df[cleaned_name] = result
+
+    return new_df, warnings_list, None
+
+
+# ============================================================
 # TITLE
 # ============================================================
 
@@ -1348,6 +1756,131 @@ if st.session_state.df is not None:
                 st.success(
                     "Column renamed successfully."
                 )
+
+                st.rerun()
+
+
+        st.divider()
+
+        # ----------------------------------------------------
+        # CALCULATED COLUMN
+        # ----------------------------------------------------
+
+        st.subheader(" Calculated Column")
+
+        st.write(
+            "Create a new column using a formula based on "
+            "existing numerical columns."
+        )
+
+        st.info(
+            "Reference columns by their exact name (spaces are "
+            "fine). Supported operators: `+`  `-`  `*`  `/`  "
+            "`%`  `**`  and parentheses `()`. Examples: "
+            "`Unit Price * Quantity`, `Revenue - Cost`, "
+            "`(Sales - Cost) / Sales`."
+        )
+
+        with st.expander("Available columns"):
+
+            column_types = pd.DataFrame({
+                "Column": df.columns,
+                "Data Type": [
+                    "Numerical"
+                    if pd.api.types.is_numeric_dtype(df[col])
+                    else "Non-numerical"
+                    for col in df.columns
+                ],
+            })
+
+            st.dataframe(
+                column_types,
+                use_container_width=True,
+                hide_index=True
+            )
+
+        calc_col_name_input = st.text_input(
+            "New column name",
+            placeholder="Total Sales",
+            key="calc_col_name_input"
+        )
+
+        calc_formula_input = st.text_input(
+            "Formula",
+            placeholder="Unit Price * Quantity",
+            key="calc_formula_input"
+        )
+
+        if st.button(
+            "Create Calculated Column",
+            use_container_width=True
+        ):
+
+            new_df, calc_warnings, calc_error = (
+                create_calculated_column(
+                    df, calc_col_name_input, calc_formula_input
+                )
+            )
+
+            if calc_error:
+
+                st.error(calc_error)
+
+            else:
+
+                created_column_name = calc_col_name_input.strip()
+
+                st.session_state.df = new_df
+
+                reset_cleaning_state()
+
+                st.session_state.calc_col_result = {
+                    "column": created_column_name,
+                    "formula": calc_formula_input.strip(),
+                    "warnings": calc_warnings,
+                    "preview": new_df[
+                        [created_column_name]
+                    ].head(5).to_dict(orient="split"),
+                }
+
+                st.rerun()
+
+        # ----------------------------------------------------
+        # CALCULATED COLUMN RESULT (shown after creation)
+        # ----------------------------------------------------
+
+        if st.session_state.calc_col_result is not None:
+
+            calc_result = st.session_state.calc_col_result
+
+            st.success(
+                f"Column '{calc_result['column']}' created "
+                f"successfully using: {calc_result['formula']}"
+            )
+
+            for warning_message in calc_result["warnings"]:
+                st.warning(warning_message)
+
+            preview_data = calc_result["preview"]
+
+            st.write("Preview of the new column (first rows):")
+
+            st.dataframe(
+                pd.DataFrame(
+                    preview_data["data"],
+                    columns=preview_data["columns"]
+                ),
+                use_container_width=True,
+                hide_index=True
+            )
+
+            if st.button(
+                "Dismiss Preview",
+                use_container_width=True,
+                key="dismiss_calc_col_preview"
+            ):
+
+                st.session_state.calc_col_result = None
 
                 st.rerun()
 
