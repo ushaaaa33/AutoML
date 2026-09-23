@@ -1195,6 +1195,975 @@ def create_calculated_column(df, column_name, formula):
 
 
 # ============================================================
+# DYNAMIC EDA — COLUMN TYPE DETECTION
+# ============================================================
+#
+# The EDA tab below asks the user to pick one column (and,
+# optionally, a second one for relationship analysis) and then
+# automatically shows the visualizations that make sense for
+# that column's data. detect_column_type() is the single place
+# that decides what "kind" of column something is; every
+# plotting function downstream trusts that classification.
+# ============================================================
+
+def _is_boolean_like_column(series):
+
+    """
+    True/False, Yes/No, Y/N, or 0/1 columns (as an actual bool
+    dtype, or as a text/numeric column with only those values)
+    are treated as boolean/categorical rather than numeric.
+    """
+
+    if pd.api.types.is_bool_dtype(series):
+        return True
+
+    values = series.dropna()
+
+    if values.empty:
+        return False
+
+    normalized_values = {
+        str(value).strip().lower() for value in values.unique()
+    }
+
+    boolean_tokens = {
+        "true", "false", "yes", "no", "y", "n",
+        "0", "1", "0.0", "1.0"
+    }
+
+    return (
+        len(normalized_values) <= 2
+        and normalized_values.issubset(boolean_tokens)
+    )
+
+
+def _is_year_like_column(series, column_name):
+
+    """
+    A numeric column named something like 'Year' or
+    'Model_Year', with plausible calendar-year values, is
+    treated as a time-related column for trend analysis.
+    """
+
+    if "year" not in str(column_name).lower():
+        return False
+
+    numeric_values = pd.to_numeric(
+        series, errors="coerce"
+    ).dropna()
+
+    if numeric_values.empty:
+        return False
+
+    in_year_range = numeric_values.between(1800, 2100)
+
+    is_whole_number = (
+        numeric_values == numeric_values.round()
+    )
+
+    return (
+        in_year_range.mean() >= 0.9
+        and is_whole_number.mean() >= 0.9
+    )
+
+
+def _looks_like_datetime_strings(series, column_name):
+
+    """
+    Heuristically detects text columns that actually hold
+    dates (e.g. 'Purchase_Date'), without misclassifying plain
+    numeric-looking strings (like a bare '2015') as dates.
+    """
+
+    sample = series.dropna().astype(str).head(200)
+
+    if sample.empty:
+        return False
+
+    name_hints_date = any(
+        hint in str(column_name).lower()
+        for hint in ["date", "time", "timestamp"]
+    )
+
+    # A column of pure digit strings (e.g. "2015") is much more
+    # likely to be a year/ID than a date, unless its name says
+    # otherwise.
+    all_pure_digits = sample.str.fullmatch(r"\d+").all()
+
+    if all_pure_digits and not name_hints_date:
+        return False
+
+    parsed = pd.to_datetime(sample, errors="coerce")
+    success_rate = parsed.notnull().mean()
+
+    required_rate = 0.7 if name_hints_date else 0.9
+
+    return success_rate >= required_rate
+
+
+def detect_column_type(df, column):
+
+    """
+    Classifies a column as one of:
+      'boolean', 'datetime', 'numeric', 'text', 'categorical'
+
+    Order matters: boolean and datetime/year checks run before
+    the general numeric check, since a bool or a year column
+    would otherwise also satisfy is_numeric_dtype().
+    """
+
+    series = df[column]
+
+    if _is_boolean_like_column(series):
+        return "boolean"
+
+    if pd.api.types.is_datetime64_any_dtype(series):
+        return "datetime"
+
+    if pd.api.types.is_numeric_dtype(series):
+
+        if _is_year_like_column(series, column):
+            return "datetime"
+
+        return "numeric"
+
+    non_null_values = series.dropna()
+
+    if non_null_values.empty:
+        return "categorical"
+
+    # Numeric columns that were loaded/stored as text (e.g.
+    # "1,200" or "$50000") still count as numeric.
+    numeric_converted = pd.to_numeric(
+        non_null_values, errors="coerce"
+    )
+
+    if numeric_converted.notnull().mean() >= 0.95:
+
+        if _is_year_like_column(series, column):
+            return "datetime"
+
+        return "numeric"
+
+    if _looks_like_datetime_strings(series, column):
+        return "datetime"
+
+    if column in detect_text_columns(df):
+        return "text"
+
+    return "categorical"
+
+
+def _get_numeric_series(df, column):
+
+    """
+    Returns a numeric pandas Series for a column, coercing
+    numeric-looking text to numbers and turning infinities into
+    NaN so downstream plots never choke on them.
+    """
+
+    return pd.to_numeric(
+        df[column], errors="coerce"
+    ).replace([np.inf, -np.inf], np.nan)
+
+
+def get_column_summary(df, column):
+
+    """
+    Builds a dictionary of summary information for a column,
+    tailored to its detected type. Always includes count,
+    missing, unique, and type; adds type-specific keys on top.
+    """
+
+    series = df[column]
+    col_type = detect_column_type(df, column)
+
+    summary = {
+        "type": col_type,
+        "count": int(series.notnull().sum()),
+        "missing": int(series.isnull().sum()),
+        "unique": int(series.nunique(dropna=True)),
+    }
+
+    if col_type == "numeric":
+
+        numeric_series = _get_numeric_series(
+            df, column
+        ).dropna()
+
+        if not numeric_series.empty:
+
+            summary.update({
+                "mean": numeric_series.mean(),
+                "median": numeric_series.median(),
+                "std": numeric_series.std(),
+                "min": numeric_series.min(),
+                "max": numeric_series.max(),
+            })
+
+    elif col_type in ("categorical", "boolean"):
+
+        counts = series.dropna().astype(str).value_counts()
+
+        if not counts.empty:
+
+            summary["most_frequent"] = counts.index[0]
+            summary["most_frequent_count"] = int(
+                counts.iloc[0]
+            )
+
+    elif col_type == "datetime":
+
+        if _is_year_like_column(series, column):
+
+            numeric_series = pd.to_numeric(
+                series, errors="coerce"
+            ).dropna()
+
+            if not numeric_series.empty:
+
+                summary["min_year"] = int(
+                    numeric_series.min()
+                )
+                summary["max_year"] = int(
+                    numeric_series.max()
+                )
+
+        else:
+
+            datetime_series = pd.to_datetime(
+                series, errors="coerce"
+            ).dropna()
+
+            if not datetime_series.empty:
+
+                summary["min_date"] = datetime_series.min()
+                summary["max_date"] = datetime_series.max()
+
+    elif col_type == "text":
+
+        text_series = series.dropna().astype(str)
+
+        if not text_series.empty:
+
+            summary["avg_length"] = (
+                text_series.str.len().mean()
+            )
+            summary["avg_word_count"] = (
+                text_series.str.split().apply(len).mean()
+            )
+
+    return summary
+
+
+# ============================================================
+# DYNAMIC EDA — PLOTTING FUNCTIONS
+# ============================================================
+#
+# Each function below builds and returns Matplotlib figures
+# (it never calls st.pyplot itself) plus a list of
+# beginner-friendly warning strings for anything that couldn't
+# be plotted. The Streamlit UI code renders the figures and
+# warnings, and is responsible for calling plt.close() on them.
+# ============================================================
+
+def plot_numeric_visualizations(df, column):
+
+    """
+    Builds a histogram, box plot, and KDE (density) plot for a
+    numeric column.
+
+    Returns a dict with keys 'histogram', 'boxplot', 'kde'
+    (each a Figure or None) and 'warnings' (a list of strings).
+    """
+
+    warnings_list = []
+
+    result = {
+        "histogram": None,
+        "boxplot": None,
+        "kde": None,
+        "warnings": warnings_list,
+    }
+
+    series = _get_numeric_series(df, column).dropna()
+
+    if series.empty:
+
+        warnings_list.append(
+            "There are not enough valid numeric values to "
+            "generate this visualization."
+        )
+
+        return result
+
+    if series.nunique() == 1:
+
+        warnings_list.append(
+            "This column contains only one unique value "
+            f"({series.iloc[0]}), so distribution analysis is "
+            "limited."
+        )
+
+    fig, ax = plt.subplots(figsize=(8, 4))
+
+    sns.histplot(series, ax=ax)
+
+    ax.set_title(f"Distribution of {column}")
+    ax.set_xlabel(column)
+    ax.set_ylabel("Frequency")
+
+    result["histogram"] = fig
+
+    fig2, ax2 = plt.subplots(figsize=(8, 3))
+
+    sns.boxplot(x=series, ax=ax2)
+
+    ax2.set_title(f"Box Plot of {column}")
+    ax2.set_xlabel(column)
+
+    result["boxplot"] = fig2
+
+    if series.nunique() >= 2 and len(series) >= 2:
+
+        try:
+
+            fig3, ax3 = plt.subplots(figsize=(8, 4))
+
+            sns.kdeplot(series, ax=ax3, fill=True)
+
+            ax3.set_title(f"Density Plot of {column}")
+            ax3.set_xlabel(column)
+            ax3.set_ylabel("Density")
+
+            result["kde"] = fig3
+
+        except Exception:
+
+            warnings_list.append(
+                "The density plot could not be generated for "
+                "this column."
+            )
+
+    else:
+
+        warnings_list.append(
+            "Not enough distinct values to generate a density "
+            "plot."
+        )
+
+    return result
+
+
+def plot_categorical_visualizations(df, column, top_n=10):
+
+    """
+    Builds a frequency bar chart and a percentage-distribution
+    chart (pie for few categories, bar otherwise) for a
+    categorical/boolean column.
+
+    Returns a dict with keys 'bar', 'percentage',
+    'total_categories', 'shown_categories', and 'warnings'.
+    """
+
+    warnings_list = []
+
+    result = {
+        "bar": None,
+        "percentage": None,
+        "total_categories": 0,
+        "shown_categories": 0,
+        "warnings": warnings_list,
+    }
+
+    series = df[column].dropna().astype(str)
+
+    if series.empty:
+
+        warnings_list.append(
+            "There are not enough valid values to generate "
+            "this visualization."
+        )
+
+        return result
+
+    counts = series.value_counts()
+    total_categories = int(counts.shape[0])
+
+    result["total_categories"] = total_categories
+
+    if total_categories == 1:
+
+        warnings_list.append(
+            "This column contains only one unique value "
+            f"({counts.index[0]}), so distribution analysis is "
+            "limited."
+        )
+
+    top_counts = counts.head(top_n)
+    shown_categories = int(top_counts.shape[0])
+
+    result["shown_categories"] = shown_categories
+
+    if total_categories > top_n:
+
+        warnings_list.append(
+            f"This column contains {total_categories} "
+            f"categories. Showing only the top {top_n} by "
+            "frequency."
+        )
+
+    longest_label = (
+        top_counts.index.astype(str).str.len().max()
+    )
+
+    use_horizontal = shown_categories > 6 or longest_label > 12
+
+    bar_title = f"Count of Records by {column}"
+
+    if total_categories > shown_categories:
+        bar_title += f" (Top {shown_categories} of {total_categories})"
+
+    if use_horizontal:
+
+        fig, ax = plt.subplots(
+            figsize=(8, max(3, shown_categories * 0.4))
+        )
+
+        top_counts.sort_values().plot(kind="barh", ax=ax)
+
+        ax.set_xlabel("Count")
+        ax.set_ylabel(column)
+
+    else:
+
+        fig, ax = plt.subplots(figsize=(9, 5))
+
+        top_counts.plot(kind="bar", ax=ax)
+
+        ax.set_xlabel(column)
+        ax.set_ylabel("Count")
+
+        ax.tick_params(axis="x", rotation=45)
+
+    ax.set_title(bar_title)
+
+    result["bar"] = fig
+
+    percentages = (
+        top_counts / series.shape[0] * 100
+    ).round(2)
+
+    if total_categories <= 6:
+
+        fig2, ax2 = plt.subplots(figsize=(6, 6))
+
+        percentages.plot(
+            kind="pie", autopct="%1.1f%%", ax=ax2, ylabel=""
+        )
+
+        ax2.set_title(f"Percentage Distribution of {column}")
+
+    else:
+
+        fig2, ax2 = plt.subplots(figsize=(9, 5))
+
+        percentages.plot(kind="bar", ax=ax2)
+
+        ax2.set_title(
+            f"Percentage Distribution of {column} "
+            f"(Top {shown_categories})"
+        )
+        ax2.set_xlabel(column)
+        ax2.set_ylabel("Percentage (%)")
+
+        ax2.tick_params(axis="x", rotation=45)
+
+    result["percentage"] = fig2
+
+    return result
+
+
+def _infer_datetime_freq(datetime_series):
+
+    """
+    Picks a sensible grouping period (Day/Month/Quarter/Year)
+    for a "records over time" chart, based on the span of dates
+    present.
+    """
+
+    span_days = (
+        datetime_series.max() - datetime_series.min()
+    ).days
+
+    if span_days <= 60:
+        return "D"
+
+    if span_days <= 730:
+        return "M"
+
+    if span_days <= 365 * 8:
+        return "Q"
+
+    return "Y"
+
+
+def plot_datetime_visualizations(
+    df, column, numeric_column=None, aggregation="mean"
+):
+
+    """
+    Builds a "records over time" line chart for a datetime or
+    year-like column, and optionally a second line chart of a
+    numeric column aggregated over the same time periods.
+
+    Returns a dict with keys 'count_over_time',
+    'numeric_trend', and 'warnings'.
+    """
+
+    warnings_list = []
+
+    result = {
+        "count_over_time": None,
+        "numeric_trend": None,
+        "warnings": warnings_list,
+    }
+
+    is_year_like = _is_year_like_column(df[column], column)
+
+    if is_year_like:
+
+        time_values = pd.to_numeric(
+            df[column], errors="coerce"
+        )
+
+    else:
+
+        time_values = pd.to_datetime(
+            df[column], errors="coerce"
+        )
+
+    valid_time = time_values.dropna()
+
+    if valid_time.empty:
+
+        warnings_list.append(
+            "There are not enough valid date/year values to "
+            "generate this visualization."
+        )
+
+        return result
+
+    if is_year_like:
+
+        counts = (
+            valid_time.astype(int)
+            .value_counts()
+            .sort_index()
+        )
+
+        x_labels = counts.index.astype(str)
+
+    else:
+
+        freq = _infer_datetime_freq(valid_time)
+
+        counts = (
+            valid_time.dt.to_period(freq)
+            .value_counts()
+            .sort_index()
+        )
+
+        x_labels = counts.index.astype(str)
+
+    fig, ax = plt.subplots(figsize=(10, 4))
+
+    ax.plot(x_labels, counts.values, marker="o")
+
+    ax.set_title("Number of Records Over Time")
+    ax.set_xlabel(column)
+    ax.set_ylabel("Count")
+
+    ax.tick_params(axis="x", rotation=45)
+
+    result["count_over_time"] = fig
+
+    if numeric_column:
+
+        numeric_values = _get_numeric_series(
+            df, numeric_column
+        )
+
+        combined = pd.DataFrame({
+            "_time": time_values,
+            "_value": numeric_values,
+        }).dropna()
+
+        if combined.empty:
+
+            warnings_list.append(
+                "There are not enough valid values to plot "
+                f"{numeric_column} over {column}."
+            )
+
+        else:
+
+            if is_year_like:
+
+                grouped = (
+                    combined
+                    .assign(_time=combined["_time"].astype(int))
+                    .groupby("_time")["_value"]
+                    .agg(aggregation)
+                    .sort_index()
+                )
+
+                x_labels_2 = grouped.index.astype(str)
+
+            else:
+
+                grouped = (
+                    combined
+                    .groupby(
+                        combined["_time"].dt.to_period(freq)
+                    )["_value"]
+                    .agg(aggregation)
+                    .sort_index()
+                )
+
+                x_labels_2 = grouped.index.astype(str)
+
+            fig2, ax2 = plt.subplots(figsize=(10, 4))
+
+            ax2.plot(
+                x_labels_2,
+                grouped.values,
+                marker="o",
+                color="darkorange"
+            )
+
+            ax2.set_title(
+                f"{aggregation.title()} {numeric_column} "
+                f"Over {column}"
+            )
+            ax2.set_xlabel(column)
+            ax2.set_ylabel(
+                f"{aggregation.title()} {numeric_column}"
+            )
+
+            ax2.tick_params(axis="x", rotation=45)
+
+            result["numeric_trend"] = fig2
+
+    return result
+
+
+def plot_text_visualizations(df, column, top_n=10):
+
+    """
+    Builds text-length and word-count distribution charts for a
+    free-text column, plus a table of the most frequent values.
+
+    Returns a dict with keys 'length_hist', 'word_count_hist',
+    'top_values' (a Series or None), 'unique_count',
+    'missing_count', and 'warnings'.
+    """
+
+    warnings_list = []
+
+    result = {
+        "length_hist": None,
+        "word_count_hist": None,
+        "top_values": None,
+        "unique_count": int(df[column].nunique(dropna=True)),
+        "missing_count": int(df[column].isnull().sum()),
+        "warnings": warnings_list,
+    }
+
+    series = df[column].dropna().astype(str)
+
+    if series.empty:
+
+        warnings_list.append(
+            "There are not enough valid values to generate "
+            "this visualization."
+        )
+
+        return result
+
+    if result["unique_count"] > 50:
+
+        warnings_list.append(
+            "This column contains many unique text values. "
+            "Showing only the top frequent values."
+        )
+
+    lengths = series.str.len()
+    word_counts = series.str.split().apply(len)
+
+    fig, ax = plt.subplots(figsize=(8, 4))
+
+    sns.histplot(lengths, ax=ax)
+
+    ax.set_title(f"Text Length Distribution — {column}")
+    ax.set_xlabel("Character Length")
+    ax.set_ylabel("Frequency")
+
+    result["length_hist"] = fig
+
+    fig2, ax2 = plt.subplots(figsize=(8, 4))
+
+    sns.histplot(word_counts, ax=ax2)
+
+    ax2.set_title(f"Word Count Distribution — {column}")
+    ax2.set_xlabel("Word Count")
+    ax2.set_ylabel("Frequency")
+
+    result["word_count_hist"] = fig2
+
+    result["top_values"] = series.value_counts().head(top_n)
+
+    return result
+
+
+def plot_numeric_relationship(df, x_column, y_column):
+
+    """
+    Builds a scatter plot (with regression trend line) between
+    two numeric columns and computes their correlation.
+
+    Returns a dict with keys 'scatter', 'correlation'
+    (a float or None), and 'warnings'.
+    """
+
+    warnings_list = []
+
+    result = {
+        "scatter": None,
+        "correlation": None,
+        "warnings": warnings_list,
+    }
+
+    plot_df = pd.DataFrame({
+        x_column: _get_numeric_series(df, x_column),
+        y_column: _get_numeric_series(df, y_column),
+    }).dropna()
+
+    if plot_df.shape[0] < 2:
+
+        warnings_list.append(
+            "There are not enough valid numeric values to "
+            "generate this visualization."
+        )
+
+        return result
+
+    result["correlation"] = float(
+        plot_df[x_column].corr(plot_df[y_column])
+    )
+
+    fig, ax = plt.subplots(figsize=(7, 5))
+
+    sns.regplot(
+        data=plot_df,
+        x=x_column,
+        y=y_column,
+        ax=ax,
+        scatter_kws={"alpha": 0.6},
+        line_kws={"color": "red"}
+    )
+
+    ax.set_title(f"{x_column} vs {y_column}")
+    ax.set_xlabel(x_column)
+    ax.set_ylabel(y_column)
+
+    result["scatter"] = fig
+
+    return result
+
+
+def plot_categorical_numeric_relationship(
+    df, cat_column, num_column, top_n=10
+):
+
+    """
+    Builds a box plot, violin plot (when there aren't too many
+    categories), and a bar chart of average values, for a
+    numeric column grouped by a categorical column.
+
+    Returns a dict with keys 'box', 'violin', 'bar_mean', and
+    'warnings'.
+    """
+
+    warnings_list = []
+
+    result = {
+        "box": None,
+        "violin": None,
+        "bar_mean": None,
+        "warnings": warnings_list,
+    }
+
+    plot_df = pd.DataFrame({
+        cat_column: df[cat_column].astype(str),
+        num_column: _get_numeric_series(df, num_column),
+    }).dropna()
+
+    if plot_df.empty:
+
+        warnings_list.append(
+            "There are not enough valid values to generate "
+            "this visualization."
+        )
+
+        return result
+
+    total_categories = plot_df[cat_column].nunique()
+
+    top_categories = (
+        plot_df[cat_column]
+        .value_counts()
+        .head(top_n)
+        .index
+    )
+
+    filtered = plot_df[
+        plot_df[cat_column].isin(top_categories)
+    ]
+
+    if total_categories > top_n:
+
+        warnings_list.append(
+            f"This column contains {total_categories} "
+            f"categories. Showing only the top {top_n} by "
+            "frequency."
+        )
+
+    order = (
+        filtered
+        .groupby(cat_column)[num_column]
+        .median()
+        .sort_values(ascending=False)
+        .index
+    )
+
+    fig, ax = plt.subplots(figsize=(9, 5))
+
+    sns.boxplot(
+        data=filtered, x=cat_column, y=num_column,
+        order=order, ax=ax
+    )
+
+    ax.set_title(f"{num_column} Distribution by {cat_column}")
+
+    ax.tick_params(axis="x", rotation=45)
+
+    result["box"] = fig
+
+    if len(order) <= 10:
+
+        fig2, ax2 = plt.subplots(figsize=(9, 5))
+
+        sns.violinplot(
+            data=filtered, x=cat_column, y=num_column,
+            order=order, ax=ax2
+        )
+
+        ax2.set_title(
+            f"{num_column} Distribution by {cat_column} "
+            "(Violin)"
+        )
+
+        ax2.tick_params(axis="x", rotation=45)
+
+        result["violin"] = fig2
+
+    means = (
+        filtered
+        .groupby(cat_column)[num_column]
+        .mean()
+        .sort_values(ascending=False)
+    )
+
+    fig3, ax3 = plt.subplots(figsize=(9, 5))
+
+    means.plot(kind="bar", ax=ax3)
+
+    ax3.set_title(f"Average {num_column} by {cat_column}")
+    ax3.set_xlabel(cat_column)
+    ax3.set_ylabel(f"Average {num_column}")
+
+    ax3.tick_params(axis="x", rotation=45)
+
+    result["bar_mean"] = fig3
+
+    return result
+
+
+def plot_categorical_categorical_relationship(
+    df, col_1, col_2, top_n=10
+):
+
+    """
+    Builds a cross-tabulation heatmap between two categorical
+    columns, limited to each column's most frequent categories.
+
+    Returns a dict with keys 'heatmap' and 'warnings'.
+    """
+
+    warnings_list = []
+
+    result = {"heatmap": None, "warnings": warnings_list}
+
+    series_1 = df[col_1].dropna().astype(str)
+    series_2 = df[col_2].dropna().astype(str)
+
+    if series_1.empty or series_2.empty:
+
+        warnings_list.append(
+            "There are not enough valid values to generate "
+            "this visualization."
+        )
+
+        return result
+
+    top_1 = series_1.value_counts().head(top_n).index
+    top_2 = series_2.value_counts().head(top_n).index
+
+    filtered = df[
+        df[col_1].astype(str).isin(top_1)
+        & df[col_2].astype(str).isin(top_2)
+    ]
+
+    if (
+        df[col_1].nunique() > top_n
+        or df[col_2].nunique() > top_n
+    ):
+
+        warnings_list.append(
+            f"Showing only the top {top_n} most frequent "
+            "categories per column."
+        )
+
+    cross_tab = pd.crosstab(
+        filtered[col_1].astype(str),
+        filtered[col_2].astype(str)
+    )
+
+    fig, ax = plt.subplots(figsize=(9, 5))
+
+    sns.heatmap(
+        cross_tab, annot=True, fmt="d", cmap="Blues", ax=ax
+    )
+
+    ax.set_title(f"{col_1} vs {col_2}")
+
+    result["heatmap"] = fig
+
+    return result
+
+
+# ============================================================
 # TITLE
 # ============================================================
 
@@ -2212,473 +3181,482 @@ if st.session_state.df is not None:
 
         st.divider()
 
-        eda_tab1, eda_tab2, eda_tab3 = st.tabs(
+        # ----------------------------------------------------
+        # MISSING VALUES OVERVIEW
+        # (dataset-level, not tied to a single selected column)
+        # ----------------------------------------------------
+
+        missing_data = (
+            df.isnull()
+            .sum()
+            .sort_values(ascending=False)
+        )
+
+        missing_data = missing_data[missing_data > 0]
+
+        if len(missing_data) > 0:
+
+            with st.expander(" Missing Values by Column"):
+
+                fig, ax = plt.subplots(figsize=(9, 4))
+
+                missing_data.plot(kind="bar", ax=ax)
+
+                ax.set_title("Missing Values by Column")
+                ax.set_xlabel("Column")
+                ax.set_ylabel("Missing Values")
+
+                ax.tick_params(axis="x", rotation=45)
+
+                st.pyplot(fig)
+
+                plt.close(fig)
+
+        st.divider()
+
+        eda_tab1, eda_tab2 = st.tabs(
             [
-                " Univariate",
-                " Bivariate",
+                " Explore a Column",
                 " Multivariate"
             ]
         )
 
         # ----------------------------------------------------
-        # UNIVARIATE ANALYSIS
+        # EXPLORE A COLUMN
+        # (dynamic, type-aware visualizations that update as
+        # soon as the user picks a different column, plus an
+        # optional second-column relationship analysis)
         # ----------------------------------------------------
 
         with eda_tab1:
 
             st.caption(
-                "Look at one column at a time — its "
-                "distribution, spread, and outliers."
+                "Pick a column and the visualizations below "
+                "will automatically adapt to its data type."
             )
 
-            st.subheader("Numerical Columns")
+            explore_column = st.selectbox(
+                "Select a column to analyze",
+                df.columns,
+                key="explore_column"
+            )
 
-            if numerical_columns:
+            explore_type = detect_column_type(
+                df, explore_column
+            )
 
-                selected_numeric = st.selectbox(
-                    "Select numerical column",
-                    numerical_columns,
-                    key="uni_numeric_col"
+            type_labels = {
+                "numeric": "Numerical",
+                "categorical": "Categorical",
+                "datetime": "Date / Time",
+                "boolean": "Boolean",
+                "text": "Free Text",
+            }
+
+            st.info(
+                "Detected type: **"
+                + type_labels.get(
+                    explore_type, explore_type.title()
+                )
+                + "**"
+            )
+
+            # --------------------------------------------
+            # COLUMN INFORMATION / SUMMARY
+            # --------------------------------------------
+
+            st.subheader(" Column Information")
+
+            summary = get_column_summary(df, explore_column)
+
+            summary_col1, summary_col2, summary_col3 = (
+                st.columns(3)
+            )
+
+            with summary_col1:
+
+                st.metric(
+                    "Non-Missing Values", summary["count"]
                 )
 
-                fig, ax = plt.subplots(
-                    figsize=(8, 4)
+            with summary_col2:
+
+                st.metric(
+                    "Missing Values", summary["missing"]
                 )
 
-                sns.histplot(
-                    df[selected_numeric].dropna(),
-                    kde=True,
-                    ax=ax
+            with summary_col3:
+
+                st.metric("Unique Values", summary["unique"])
+
+            if explore_type == "numeric" and "mean" in summary:
+
+                stat_cols = st.columns(5)
+
+                with stat_cols[0]:
+                    st.metric(
+                        "Mean", f"{summary['mean']:.2f}"
+                    )
+
+                with stat_cols[1]:
+                    st.metric(
+                        "Median", f"{summary['median']:.2f}"
+                    )
+
+                with stat_cols[2]:
+                    st.metric(
+                        "Std Dev", f"{summary['std']:.2f}"
+                    )
+
+                with stat_cols[3]:
+                    st.metric(
+                        "Min", f"{summary['min']:.2f}"
+                    )
+
+                with stat_cols[4]:
+                    st.metric(
+                        "Max", f"{summary['max']:.2f}"
+                    )
+
+            elif (
+                explore_type in ("categorical", "boolean")
+                and "most_frequent" in summary
+            ):
+
+                st.write(
+                    "Most frequent value: **"
+                    f"{summary['most_frequent']}** "
+                    f"({summary['most_frequent_count']} "
+                    "records)"
                 )
 
-                ax.set_title(
-                    f"Distribution of {selected_numeric}"
+            elif explore_type == "datetime":
+
+                if "min_year" in summary:
+
+                    st.write(
+                        f"Year range: **{summary['min_year']}"
+                        f" – {summary['max_year']}**"
+                    )
+
+                elif "min_date" in summary:
+
+                    st.write(
+                        "Date range: **"
+                        f"{summary['min_date'].date()} – "
+                        f"{summary['max_date'].date()}**"
+                    )
+
+            elif explore_type == "text" and "avg_length" in summary:
+
+                st.write(
+                    "Average length: **"
+                    f"{summary['avg_length']:.1f} characters"
+                    "** | Average word count: **"
+                    f"{summary['avg_word_count']:.1f} words**"
                 )
 
-                ax.set_xlabel(
-                    selected_numeric
+            st.divider()
+
+            # --------------------------------------------
+            # RECOMMENDED VISUALIZATIONS
+            # --------------------------------------------
+
+            st.subheader(" Recommended Visualizations")
+
+            if explore_type == "numeric":
+
+                viz = plot_numeric_visualizations(
+                    df, explore_column
                 )
 
-                ax.set_ylabel(
-                    "Frequency"
+                for warning_message in viz["warnings"]:
+                    st.warning(warning_message)
+
+                viz_col1, viz_col2 = st.columns(2)
+
+                with viz_col1:
+
+                    if viz["histogram"] is not None:
+                        st.pyplot(viz["histogram"])
+                        plt.close(viz["histogram"])
+
+                with viz_col2:
+
+                    if viz["boxplot"] is not None:
+                        st.pyplot(viz["boxplot"])
+                        plt.close(viz["boxplot"])
+
+                if viz["kde"] is not None:
+                    st.pyplot(viz["kde"])
+                    plt.close(viz["kde"])
+
+            elif explore_type in ("categorical", "boolean"):
+
+                viz = plot_categorical_visualizations(
+                    df, explore_column
                 )
 
-                st.pyplot(fig)
+                for warning_message in viz["warnings"]:
+                    st.warning(warning_message)
 
-                plt.close(fig)
+                viz_col1, viz_col2 = st.columns(2)
 
-                stats_series = df[selected_numeric].dropna()
+                with viz_col1:
 
-                stats_table = pd.DataFrame({
-                    "Statistic": [
-                        "Mean", "Median", "Std Dev",
-                        "Skewness", "Kurtosis"
+                    if viz["bar"] is not None:
+                        st.pyplot(viz["bar"])
+                        plt.close(viz["bar"])
+
+                with viz_col2:
+
+                    if viz["percentage"] is not None:
+                        st.pyplot(viz["percentage"])
+                        plt.close(viz["percentage"])
+
+            elif explore_type == "datetime":
+
+                viz = plot_datetime_visualizations(
+                    df, explore_column
+                )
+
+                for warning_message in viz["warnings"]:
+                    st.warning(warning_message)
+
+                if viz["count_over_time"] is not None:
+                    st.pyplot(viz["count_over_time"])
+                    plt.close(viz["count_over_time"])
+
+            elif explore_type == "text":
+
+                viz = plot_text_visualizations(
+                    df, explore_column
+                )
+
+                for warning_message in viz["warnings"]:
+                    st.warning(warning_message)
+
+                viz_col1, viz_col2 = st.columns(2)
+
+                with viz_col1:
+
+                    if viz["length_hist"] is not None:
+                        st.pyplot(viz["length_hist"])
+                        plt.close(viz["length_hist"])
+
+                with viz_col2:
+
+                    if viz["word_count_hist"] is not None:
+                        st.pyplot(viz["word_count_hist"])
+                        plt.close(viz["word_count_hist"])
+
+                if viz["top_values"] is not None:
+
+                    st.write(
+                        f"Top {len(viz['top_values'])} most "
+                        "frequent values:"
+                    )
+
+                    st.dataframe(
+                        viz["top_values"].rename("Count"),
+                        use_container_width=True
+                    )
+
+            st.divider()
+
+            # --------------------------------------------
+            # OPTIONAL RELATIONSHIP ANALYSIS
+            # --------------------------------------------
+
+            st.subheader(" Optional Relationship Analysis")
+
+            if explore_type == "numeric":
+
+                other_numeric_options = ["None"] + [
+                    c for c in numerical_columns
+                    if c != explore_column
+                ]
+
+                second_numeric = st.selectbox(
+                    "Compare against a second numerical "
+                    "column",
+                    other_numeric_options,
+                    key="explore_second_numeric"
+                )
+
+                if second_numeric != "None":
+
+                    rel = plot_numeric_relationship(
+                        df, explore_column, second_numeric
+                    )
+
+                    for warning_message in rel["warnings"]:
+                        st.warning(warning_message)
+
+                    if rel["scatter"] is not None:
+
+                        if rel["correlation"] is not None:
+
+                            st.metric(
+                                "Correlation Coefficient",
+                                f"{rel['correlation']:.3f}"
+                            )
+
+                        st.pyplot(rel["scatter"])
+                        plt.close(rel["scatter"])
+
+                else:
+
+                    st.caption(
+                        "Select a second numerical column to "
+                        "see a scatter plot and correlation."
+                    )
+
+            elif explore_type in ("categorical", "boolean"):
+
+                relationship_type = st.radio(
+                    "Compare against",
+                    [
+                        "A numerical column",
+                        "Another categorical column"
                     ],
-                    "Value": [
-                        stats_series.mean(),
-                        stats_series.median(),
-                        stats_series.std(),
-                        stats_series.skew(),
-                        stats_series.kurt()
-                    ]
-                })
-
-                st.dataframe(
-                    stats_table,
-                    use_container_width=True,
-                    hide_index=True
+                    key="explore_cat_rel_type",
+                    horizontal=True
                 )
 
-            else:
+                if relationship_type == "A numerical column":
 
-                st.info(
-                    "No numerical columns available."
-                )
+                    if numerical_columns:
 
+                        second_numeric = st.selectbox(
+                            "Numerical column",
+                            numerical_columns,
+                            key="explore_cat_numeric"
+                        )
 
-            st.divider()
+                        rel = (
+                            plot_categorical_numeric_relationship(
+                                df, explore_column,
+                                second_numeric
+                            )
+                        )
 
-            st.subheader(" Categorical Columns")
+                        for warning_message in rel["warnings"]:
+                            st.warning(warning_message)
 
-            if categorical_columns:
+                        if rel["box"] is not None:
+                            st.pyplot(rel["box"])
+                            plt.close(rel["box"])
 
-                selected_categorical = st.selectbox(
-                    "Select categorical column",
-                    categorical_columns,
-                    key="uni_categorical_col"
-                )
+                        if rel["bar_mean"] is not None:
+                            st.pyplot(rel["bar_mean"])
+                            plt.close(rel["bar_mean"])
 
-                counts = (
-                    df[selected_categorical]
-                    .astype(str)
-                    .value_counts()
-                    .head(15)
-                )
+                        if rel["violin"] is not None:
+                            st.pyplot(rel["violin"])
+                            plt.close(rel["violin"])
 
-                fig, ax = plt.subplots(
-                    figsize=(9, 5)
-                )
+                    else:
 
-                counts.plot(
-                    kind="bar",
-                    ax=ax
-                )
+                        st.info(
+                            "No numerical columns are "
+                            "available for this comparison."
+                        )
 
-                ax.set_title(
-                    f"Distribution of {selected_categorical}"
-                )
+                else:
 
-                ax.set_xlabel(
-                    selected_categorical
-                )
-
-                ax.set_ylabel(
-                    "Count"
-                )
-
-                plt.xticks(
-                    rotation=45
-                )
-
-                st.pyplot(fig)
-
-                plt.close(fig)
-
-            else:
-
-                st.info(
-                    "No categorical columns available."
-                )
-
-
-            st.divider()
-
-            st.subheader(" Outlier Visualization")
-
-            if numerical_columns:
-
-                selected_box_column = st.selectbox(
-                    "Select column for boxplot",
-                    numerical_columns,
-                    key="boxplot_column"
-                )
-
-                fig, ax = plt.subplots(
-                    figsize=(8, 3)
-                )
-
-                sns.boxplot(
-                    x=df[selected_box_column],
-                    ax=ax
-                )
-
-                ax.set_title(
-                    f"Boxplot of {selected_box_column}"
-                )
-
-                st.pyplot(fig)
-
-                plt.close(fig)
-
-            else:
-
-                st.info(
-                    "No numerical columns available."
-                )
-
-
-            st.divider()
-
-            st.subheader(" Missing Values")
-
-            missing_data = (
-                df.isnull()
-                .sum()
-                .sort_values(
-                    ascending=False
-                )
-            )
-
-            missing_data = missing_data[
-                missing_data > 0
-            ]
-
-            if len(missing_data) > 0:
-
-                fig, ax = plt.subplots(
-                    figsize=(9, 4)
-                )
-
-                missing_data.plot(
-                    kind="bar",
-                    ax=ax
-                )
-
-                ax.set_title(
-                    "Missing Values by Column"
-                )
-
-                ax.set_xlabel(
-                    "Column"
-                )
-
-                ax.set_ylabel(
-                    "Missing Values"
-                )
-
-                plt.xticks(
-                    rotation=45
-                )
-
-                st.pyplot(fig)
-
-                plt.close(fig)
-
-            else:
-
-                st.success(
-                    "There are no missing values."
-                )
-
-        # ----------------------------------------------------
-        # BIVARIATE ANALYSIS
-        # ----------------------------------------------------
-
-        with eda_tab2:
-
-            st.caption(
-                "Look at the relationship between two columns "
-                "at a time."
-            )
-
-            st.subheader(" Numerical vs Numerical")
-
-            if len(numerical_columns) >= 2:
-
-                biv_col1, biv_col2 = st.columns(2)
-
-                with biv_col1:
-
-                    x_column = st.selectbox(
-                        "X-axis",
-                        numerical_columns,
-                        key="biv_num_x"
-                    )
-
-                with biv_col2:
-
-                    y_options = [
-                        col for col in numerical_columns
-                        if col != x_column
+                    other_categorical_options = [
+                        c for c in categorical_columns
+                        if c != explore_column
                     ]
 
-                    y_column = st.selectbox(
-                        "Y-axis",
-                        y_options,
-                        key="biv_num_y"
+                    if other_categorical_options:
+
+                        second_categorical = st.selectbox(
+                            "Categorical column",
+                            other_categorical_options,
+                            key="explore_cat_cat"
+                        )
+
+                        rel = (
+                            plot_categorical_categorical_relationship(
+                                df, explore_column,
+                                second_categorical
+                            )
+                        )
+
+                        for warning_message in rel["warnings"]:
+                            st.warning(warning_message)
+
+                        if rel["heatmap"] is not None:
+                            st.pyplot(rel["heatmap"])
+                            plt.close(rel["heatmap"])
+
+                    else:
+
+                        st.info(
+                            "No other categorical columns are "
+                            "available for this comparison."
+                        )
+
+            elif explore_type == "datetime":
+
+                if numerical_columns:
+
+                    trend_numeric = st.selectbox(
+                        "Track a numerical column over time "
+                        "(optional)",
+                        ["None"] + numerical_columns,
+                        key="explore_datetime_numeric"
                     )
 
-                fig, ax = plt.subplots(
-                    figsize=(8, 5)
-                )
-
-                sns.scatterplot(
-                    data=df,
-                    x=x_column,
-                    y=y_column,
-                    ax=ax
-                )
-
-                ax.set_title(
-                    f"{x_column} vs {y_column}"
-                )
-
-                st.pyplot(fig)
-
-                plt.close(fig)
-
-            else:
-
-                st.info(
-                    "At least two numerical columns are "
-                    "required for this analysis."
-                )
-
-
-            st.divider()
-
-            st.subheader(" Categorical vs Numerical")
-
-            if categorical_columns and numerical_columns:
-
-                biv_col3, biv_col4 = st.columns(2)
-
-                with biv_col3:
-
-                    cat_column = st.selectbox(
-                        "Categorical column",
-                        categorical_columns,
-                        key="biv_cat_col"
+                    aggregation_choice = st.selectbox(
+                        "Aggregation method",
+                        ["mean", "sum", "median", "count"],
+                        key="explore_datetime_agg"
                     )
 
-                with biv_col4:
+                    if trend_numeric != "None":
 
-                    num_column = st.selectbox(
-                        "Numerical column",
-                        numerical_columns,
-                        key="biv_num_col"
-                    )
+                        rel = plot_datetime_visualizations(
+                            df, explore_column,
+                            numeric_column=trend_numeric,
+                            aggregation=aggregation_choice
+                        )
 
-                top_categories = (
-                    df[cat_column]
-                    .astype(str)
-                    .value_counts()
-                    .head(10)
-                    .index
-                )
+                        for warning_message in rel["warnings"]:
+                            st.warning(warning_message)
 
-                filtered_df = df[
-                    df[cat_column].astype(str).isin(
-                        top_categories
-                    )
-                ]
+                        if rel["numeric_trend"] is not None:
+                            st.pyplot(rel["numeric_trend"])
+                            plt.close(rel["numeric_trend"])
 
-                fig, ax = plt.subplots(
-                    figsize=(9, 5)
-                )
+                    else:
 
-                sns.boxplot(
-                    data=filtered_df,
-                    x=cat_column,
-                    y=num_column,
-                    ax=ax
-                )
+                        st.caption(
+                            "Select a numerical column to see "
+                            "its trend over time."
+                        )
 
-                ax.set_title(
-                    f"{num_column} by {cat_column}"
-                )
+                else:
 
-                plt.xticks(
-                    rotation=45
-                )
-
-                st.pyplot(fig)
-
-                plt.close(fig)
-
-                if df[cat_column].nunique() > 10:
-
-                    st.caption(
-                        "Showing the top 10 most frequent "
-                        "categories."
+                    st.info(
+                        "No numerical columns are available "
+                        "for trend analysis."
                     )
 
             else:
 
-                st.info(
-                    "At least one categorical and one "
-                    "numerical column are required for this "
-                    "analysis."
-                )
-
-
-            st.divider()
-
-            st.subheader(" Categorical vs Categorical")
-
-            if len(categorical_columns) >= 2:
-
-                biv_col5, biv_col6 = st.columns(2)
-
-                with biv_col5:
-
-                    cat_col_1 = st.selectbox(
-                        "First categorical column",
-                        categorical_columns,
-                        key="biv_cat_1"
-                    )
-
-                with biv_col6:
-
-                    cat_options_2 = [
-                        col for col in categorical_columns
-                        if col != cat_col_1
-                    ]
-
-                    cat_col_2 = st.selectbox(
-                        "Second categorical column",
-                        cat_options_2,
-                        key="biv_cat_2"
-                    )
-
-                top_1 = (
-                    df[cat_col_1]
-                    .astype(str)
-                    .value_counts()
-                    .head(10)
-                    .index
-                )
-
-                top_2 = (
-                    df[cat_col_2]
-                    .astype(str)
-                    .value_counts()
-                    .head(10)
-                    .index
-                )
-
-                filtered_df = df[
-                    df[cat_col_1].astype(str).isin(top_1) &
-                    df[cat_col_2].astype(str).isin(top_2)
-                ]
-
-                cross_tab = pd.crosstab(
-                    filtered_df[cat_col_1],
-                    filtered_df[cat_col_2]
-                )
-
-                fig, ax = plt.subplots(
-                    figsize=(9, 5)
-                )
-
-                sns.heatmap(
-                    cross_tab,
-                    annot=True,
-                    fmt="d",
-                    cmap="Blues",
-                    ax=ax
-                )
-
-                ax.set_title(
-                    f"{cat_col_1} vs {cat_col_2}"
-                )
-
-                st.pyplot(fig)
-
-                plt.close(fig)
-
-                if (
-                    df[cat_col_1].nunique() > 10
-                    or df[cat_col_2].nunique() > 10
-                ):
-
-                    st.caption(
-                        "Showing the top 10 most frequent "
-                        "categories per column."
-                    )
-
-            else:
-
-                st.info(
-                    "At least two categorical columns are "
-                    "required for this analysis."
+                st.caption(
+                    "Relationship analysis isn't available "
+                    "for free-text columns."
                 )
 
         # ----------------------------------------------------
         # MULTIVARIATE ANALYSIS
         # ----------------------------------------------------
 
-        with eda_tab3:
+        with eda_tab2:
 
             st.caption(
                 "Look at relationships among three or more "
@@ -2859,8 +3837,6 @@ if st.session_state.df is not None:
                     "numerical column are required for this "
                     "analysis."
                 )
-
-
 # ============================================================
 # NO DATA MESSAGE
 # ============================================================
