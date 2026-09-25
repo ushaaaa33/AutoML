@@ -4,3 +4,7 @@ numpy
 matplotlib
 seaborn
 scikit-learn
+openpyxl 
+requests 
+python-dotenv 
+huggingface-hub

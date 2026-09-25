@@ -7,6 +7,20 @@ import seaborn as sns
 import ast
 import re
 import operator
+import os
+import json
+import requests
+
+try:
+    from huggingface_hub import InferenceClient
+except ImportError:
+    InferenceClient = None
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
 
 import warnings
 
@@ -45,6 +59,21 @@ if "clean_summary" not in st.session_state:
 
 if "calc_col_result" not in st.session_state:
     st.session_state.calc_col_result = None
+    st.session_state.ai_eda_summary = None
+
+if "ai_eda_summary" not in st.session_state:
+    st.session_state.ai_eda_summary = None
+
+if "ai_provider" not in st.session_state:
+    st.session_state.ai_provider = "Groq"
+
+if "ai_api_keys" not in st.session_state:
+    st.session_state.ai_api_keys = {
+        "Groq": os.getenv("GROQ_API_KEY", ""),
+    }
+
+if "ai_model" not in st.session_state:
+    st.session_state.ai_model = "openai/gpt-oss-120b"
 
 
 # ============================================================
@@ -200,6 +229,328 @@ def handle_outliers(data, method):
             )
 
     return data.reset_index(drop=True)
+
+
+# ============================================================
+# AI-POWERED EDA NARRATION
+# (Build a compact stats profile -> send to an LLM API ->
+#  show a plain-language description of the EDA)
+# ============================================================
+
+# Groq uses its OpenAI-compatible Chat Completions API.
+DEFAULT_MODELS = {
+    "Hugging Face (Free)": "meta-llama/Llama-3.1-8B-Instruct",
+    "Groq": "openai/gpt-oss-120b",
+    "OpenAI": "gpt-4o-mini",
+    "Anthropic (Claude)": "claude-sonnet-4-6",
+}
+
+API_ENDPOINTS = {
+    "Groq": "https://api.groq.com/openai/v1/chat/completions",
+    "OpenAI": "https://api.openai.com/v1/chat/completions",
+    "Anthropic (Claude)": "https://api.anthropic.com/v1/messages",
+}
+
+PROVIDER_HELP = {
+    "Hugging Face (Free)": (
+        "Free. Get a token at https://huggingface.co/settings/tokens "
+        "(a 'Read' token is enough), or put HF_TOKEN=your_token in a "
+        ".env file next to this app so it's picked up automatically."
+    ),
+    "Groq": "Paid — requires a Groq API key.",
+    "OpenAI": "Paid — requires a billed OpenAI API key.",
+    "Anthropic (Claude)": "Paid — requires a billed Anthropic API key.",
+}
+
+
+def build_dataset_profile(df, numerical_columns, categorical_columns):
+
+    """
+    Builds a compact, text-only statistical profile of the
+    DataFrame (shape, dtypes, missingness, numeric summary
+    stats, skewness, top categories, correlated pairs,
+    duplicate rows) to hand to an LLM as context, instead of
+    sending the raw data itself.
+    """
+
+    lines = []
+
+    lines.append(f"Rows: {len(df)}, Columns: {len(df.columns)}")
+
+    duplicate_count = int(df.duplicated().sum())
+    lines.append(f"Duplicate rows: {duplicate_count}")
+
+    missing = df.isnull().sum()
+    missing = missing[missing > 0]
+
+    if len(missing) > 0:
+
+        lines.append("\nColumns with missing values (count, % of rows):")
+
+        for column, count in missing.sort_values(ascending=False).items():
+
+            pct = round(100 * count / len(df), 1) if len(df) else 0
+            lines.append(f"- {column}: {count} ({pct}%)")
+
+    else:
+
+        lines.append("\nNo missing values in any column.")
+
+    if numerical_columns:
+
+        lines.append("\nNumerical column summary (mean, std, min, 50%, max, skew):")
+
+        described = df[numerical_columns].describe().T
+
+        for column in numerical_columns[:20]:
+
+            try:
+
+                skew_value = round(float(df[column].skew()), 2)
+
+                row = described.loc[column]
+
+                lines.append(
+                    f"- {column}: mean={round(row['mean'], 2)}, "
+                    f"std={round(row['std'], 2)}, min={round(row['min'], 2)}, "
+                    f"median={round(row['50%'], 2)}, max={round(row['max'], 2)}, "
+                    f"skew={skew_value}"
+                )
+
+            except Exception:
+                continue
+
+        outlier_notes = []
+
+        for column in numerical_columns[:20]:
+
+            bounds = iqr_bounds(df[column])
+
+            if bounds is None:
+                continue
+
+            lower_bound, upper_bound = bounds
+
+            outlier_count = int(
+                ((df[column] < lower_bound) | (df[column] > upper_bound)).sum()
+            )
+
+            if outlier_count > 0:
+                outlier_notes.append(f"{column} ({outlier_count} rows)")
+
+        if outlier_notes:
+
+            lines.append(
+                "\nColumns with IQR-based outliers: "
+                + ", ".join(outlier_notes)
+            )
+
+    if categorical_columns:
+
+        lines.append("\nCategorical column top values (up to 10 columns):")
+
+        for column in categorical_columns[:10]:
+
+            value_counts = df[column].astype(str).value_counts().head(3)
+
+            top_values = ", ".join(
+                f"{index} ({count})" for index, count in value_counts.items()
+            )
+
+            lines.append(
+                f"- {column}: {df[column].nunique()} unique values; "
+                f"top: {top_values}"
+            )
+
+    if len(numerical_columns) >= 2:
+
+        correlation = df[numerical_columns].corr(numeric_only=True)
+
+        pairs = []
+
+        for i, col_a in enumerate(correlation.columns):
+
+            for col_b in correlation.columns[i + 1:]:
+
+                r_value = correlation.loc[col_a, col_b]
+
+                if pd.notnull(r_value) and abs(r_value) >= 0.5:
+                    pairs.append((col_a, col_b, round(float(r_value), 2)))
+
+        if pairs:
+
+            pairs.sort(key=lambda item: abs(item[2]), reverse=True)
+
+            lines.append("\nNotably correlated numerical pairs (|r| >= 0.5):")
+
+            for col_a, col_b, r_value in pairs[:15]:
+                lines.append(f"- {col_a} & {col_b}: r={r_value}")
+
+    return "\n".join(lines)
+
+
+def call_llm_api(provider, api_key, model, prompt):
+    """
+    Send the dataset profile to the selected AI provider.
+
+    Groq and OpenAI use OpenAI-compatible chat completions.
+    Anthropic uses its Messages API.
+    Hugging Face uses InferenceClient.
+    """
+
+    if not api_key or not api_key.strip():
+        raise ValueError(f"No API key was provided for {provider}.")
+
+    api_key = api_key.strip()
+    model = model.strip()
+
+    system_prompt = (
+        "You are a data analyst. You will be given a compact "
+        "statistical profile of a dataset (not the raw rows). "
+        "Write a clear, plain-language exploratory data analysis "
+        "summary covering: overall shape/quality of the data, "
+        "notable distributions or skew, missing-value patterns, "
+        "outliers, interesting correlations, and 2-4 concrete "
+        "recommendations for cleaning or modeling next steps. "
+        "Use short paragraphs and bullet points. Do not invent "
+        "numbers that are not present in the profile."
+    )
+
+    if provider == "Hugging Face (Free)":
+        client = InferenceClient(
+            provider="hf-inference",
+            api_key=api_key,
+        )
+
+        response = client.chat_completion(
+            model=model,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": prompt},
+            ],
+            max_tokens=800,
+        )
+
+        return response.choices[0].message.content.strip()
+
+    if provider == "Anthropic (Claude)":
+        response = requests.post(
+            API_ENDPOINTS[provider],
+            headers={
+                "x-api-key": api_key,
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json",
+            },
+            json={
+                "model": model,
+                "max_tokens": 1000,
+                "system": system_prompt,
+                "messages": [
+                    {"role": "user", "content": prompt}
+                ],
+            },
+            timeout=60,
+        )
+
+        if response.status_code != 200:
+            try:
+                error_detail = response.json()
+            except ValueError:
+                error_detail = response.text[:500]
+            raise RuntimeError(
+                f"{provider} API error ({response.status_code}): "
+                f"{error_detail}"
+            )
+
+        data = response.json()
+        text_blocks = [
+            block.get("text", "")
+            for block in data.get("content", [])
+            if block.get("type") == "text"
+        ]
+
+        result = "\n".join(text_blocks).strip()
+        if not result:
+            raise RuntimeError("Anthropic returned an empty response.")
+        return result
+
+    if provider in ("Groq", "OpenAI"):
+        response = requests.post(
+            API_ENDPOINTS[provider],
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": prompt},
+                ],
+                "temperature": 0.4,
+            },
+            timeout=60,
+        )
+
+        if response.status_code != 200:
+            try:
+                error_detail = response.json()
+            except ValueError:
+                error_detail = response.text[:500]
+
+            # Give a clear message for the common Groq
+            # authentication mistake.
+            if provider == "Groq" and response.status_code in (401, 403, 400):
+                raise RuntimeError(
+                    "Groq rejected the API key. Make sure you created the key "
+                    "in the Groq Console, copied the complete gsk_... key, "
+                    "and that AI Settings is using the Groq key rather than "
+                    "a Hugging Face/OpenAI/xAI key. "
+                    f"API response: {error_detail}"
+                )
+
+            raise RuntimeError(
+                f"{provider} API error ({response.status_code}): "
+                f"{error_detail}"
+            )
+
+        data = response.json()
+
+        try:
+            result = data["choices"][0]["message"]["content"].strip()
+        except (KeyError, IndexError, TypeError):
+            raise RuntimeError(
+                f"{provider} returned an unexpected response: "
+                f"{data}"
+            )
+
+        if not result:
+            raise RuntimeError(f"{provider} returned an empty response.")
+
+        return result
+
+    raise ValueError(f"Unsupported AI provider: {provider}")
+
+
+def generate_ai_eda_insights(df, numerical_columns, categorical_columns, provider, api_key, model):
+
+    """
+    Builds the dataset profile and asks the selected LLM
+    provider to narrate it. Returns the narration text.
+    """
+
+    profile_text = build_dataset_profile(
+        df, numerical_columns, categorical_columns
+    )
+
+    prompt = (
+        "Here is the statistical profile of a dataset:\n\n"
+        f"{profile_text}\n\n"
+        "Write the EDA summary as described."
+    )
+
+    return call_llm_api(provider, api_key, model, prompt)
+
 
 
 # ============================================================
@@ -3178,6 +3529,98 @@ if st.session_state.df is not None:
         categorical_columns = df.select_dtypes(
             exclude=np.number
         ).columns.tolist()
+
+        st.divider()
+
+        # ----------------------------------------------------
+        # AI-GENERATED EDA INSIGHTS
+        # ----------------------------------------------------
+
+        st.subheader(" AI-Generated Insights")
+        st.caption(
+            "Send a compact statistical summary of this dataset "
+            "(not the raw rows) to Groq and get a plain-language "
+            "description of the EDA."
+        )
+
+        with st.expander("AI Settings", expanded=False):
+            st.text_input(
+                "Provider",
+                value="Groq",
+                disabled=True,
+                key="ai_provider_display",
+            )
+
+            st.text_input(
+                "Model",
+                value=st.session_state.ai_model,
+                key="ai_model_input",
+                help="Groq model used for EDA narration.",
+            )
+            st.session_state.ai_model = "openai/gpt-oss-120b"
+
+            api_key = st.text_input(
+                "Groq API Key",
+                value=st.session_state.ai_api_keys.get("Groq", ""),
+                type="password",
+                key="api_key_input__Groq",
+                help=(
+                    "Set GROQ_API_KEY in your environment or .env file. "
+                    "The key is used only for the current Streamlit session."
+                ),
+            )
+            st.session_state.ai_api_keys["Groq"] = api_key
+
+            if not api_key:
+                st.info(
+                    "Set GROQ_API_KEY in your .env file or enter your "
+                    "Groq key above."
+                )
+
+        generate_col, clear_col = st.columns([3, 1])
+
+        with generate_col:
+            generate_clicked = st.button(
+                "Generate AI Insights",
+                use_container_width=True,
+                key="generate_ai_insights_button",
+            )
+
+        with clear_col:
+            if st.button(
+                "Clear",
+                use_container_width=True,
+                key="clear_ai_insights_button",
+            ):
+                st.session_state.ai_eda_summary = None
+
+        if generate_clicked:
+            selected_api_key = st.session_state.ai_api_keys.get("Groq", "")
+
+            if not selected_api_key or not selected_api_key.strip():
+                st.warning(
+                    "Enter a Groq API key in AI Settings or set "
+                    "GROQ_API_KEY in your .env file."
+                )
+            else:
+                with st.spinner("Analyzing dataset with Groq AI..."):
+                    try:
+                        st.session_state.ai_eda_summary = (
+                            generate_ai_eda_insights(
+                                df,
+                                numerical_columns,
+                                categorical_columns,
+                                "Groq",
+                                selected_api_key.strip(),
+                                "openai/gpt-oss-120b",
+                            )
+                        )
+                    except Exception as error:
+                        st.session_state.ai_eda_summary = None
+                        st.error(f"AI request failed: {error}")
+
+        if st.session_state.ai_eda_summary:
+            st.markdown(st.session_state.ai_eda_summary)
 
         st.divider()
 
