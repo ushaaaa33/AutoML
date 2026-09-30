@@ -1546,6 +1546,264 @@ def create_calculated_column(df, column_name, formula):
 
 
 # ============================================================
+# ADD COLUMN FEATURE — BLANK/DEFAULT COLUMN
+# AND GUIDED FORMULA BUILDER
+#
+# The "Add Column" section offers two ways to create a column:
+#   1. A blank column with a default value (add_blank_column).
+#   2. A calculated column built from a guided column/operator/
+#      column (or constant) picker (add_calculated_column_from
+#      _builder), which avoids free-text formulas entirely for
+#      users who prefer point-and-click.
+#   3. An "Advanced Formula" mode for power users, which reuses
+#      the existing safe AST-based create_calculated_column()
+#      defined above rather than duplicating that logic.
+# ============================================================
+
+def validate_new_column_name(column_name, existing_columns):
+
+    """
+    Thin, descriptively-named wrapper around
+    validate_calculated_column_name(), reused here so the
+    "Add Column" helpers don't duplicate name-validation logic.
+    """
+
+    return validate_calculated_column_name(
+        column_name, existing_columns
+    )
+
+
+def add_blank_column(df, column_name, value_type, raw_value):
+
+    """
+    Creates a new column filled with a single default value of
+    the requested type ('Text', 'Number', or 'Boolean').
+
+    Returns (new_df, warnings, error). On failure, new_df is
+    None and error explains what went wrong.
+    """
+
+    is_valid, cleaned_name, name_error = validate_new_column_name(
+        column_name, df.columns.tolist()
+    )
+
+    if not is_valid:
+        return None, [], name_error
+
+    if value_type == "Number":
+
+        try:
+
+            default_value = float(raw_value)
+
+            # Store whole numbers as ints for a cleaner column.
+            if default_value.is_integer():
+                default_value = int(default_value)
+
+        except (TypeError, ValueError):
+
+            return None, [], (
+                "Please enter a valid number for the default "
+                "value."
+            )
+
+    elif value_type == "Boolean":
+
+        default_value = bool(raw_value)
+
+    else:
+
+        default_value = (
+            str(raw_value) if raw_value is not None else ""
+        )
+
+    new_df = df.copy()
+
+    if len(new_df) == 0:
+        new_df[cleaned_name] = pd.Series(dtype=object)
+    else:
+        new_df[cleaned_name] = default_value
+
+    return new_df, [], None
+
+
+# Operator symbols supported by the guided formula builder,
+# mapped to real Python arithmetic functions. Kept identical to
+# the operators supported by the advanced/free-text formula
+# mode for consistency.
+_BUILDER_OPERATORS = {
+    "+": operator.add,
+    "-": operator.sub,
+    "*": operator.mul,
+    "/": operator.truediv,
+    "%": operator.mod,
+    "**": operator.pow,
+}
+
+
+def _resolve_builder_operand(df, operand):
+
+    """
+    Resolves one side of a guided-builder formula.
+
+    operand is a dict: {"kind": "column", "value": <col name>}
+    or {"kind": "constant", "value": <number>}.
+
+    Returns (resolved, error). resolved is a numeric pandas
+    Series for a column operand, or a plain float for a
+    constant operand.
+    """
+
+    if operand["kind"] == "column":
+
+        column = operand["value"]
+
+        if column not in df.columns:
+
+            return None, (
+                f"Column '{column}' does not exist in the "
+                "current dataset."
+            )
+
+        series = df[column]
+
+        if pd.api.types.is_numeric_dtype(series):
+            return series, None
+
+        numeric_series = pd.to_numeric(series, errors="coerce")
+
+        became_missing = (
+            numeric_series.isnull() & series.notnull()
+        ).sum()
+
+        if became_missing > 0:
+
+            return None, (
+                f"Column '{column}' contains non-numeric "
+                "values, so it can't be used in this "
+                "calculation."
+            )
+
+        return numeric_series, None
+
+    # Constant operand.
+    try:
+        return float(operand["value"]), None
+    except (TypeError, ValueError):
+        return None, "Please enter a valid numeric constant."
+
+
+def calculate_column_from_operands(
+    df, left_operand, operator_symbol, right_operand
+):
+
+    """
+    Computes a result Series from two operands (each either a
+    column or a constant) and an operator symbol, without
+    building or parsing any formula text.
+
+    Returns (result_series, warnings, error).
+    """
+
+    if operator_symbol not in _BUILDER_OPERATORS:
+
+        return None, [], (
+            "Unsupported operator. Supported operators are "
+            "+ - * / % **."
+        )
+
+    left_value, left_error = _resolve_builder_operand(
+        df, left_operand
+    )
+
+    if left_error:
+        return None, [], left_error
+
+    right_value, right_error = _resolve_builder_operand(
+        df, right_operand
+    )
+
+    if right_error:
+        return None, [], right_error
+
+    if len(df) == 0:
+        return pd.Series(dtype="float64"), [], None
+
+    op_func = _BUILDER_OPERATORS[operator_symbol]
+
+    try:
+
+        with np.errstate(divide="ignore", invalid="ignore"):
+            result = op_func(left_value, right_value)
+
+    except Exception as e:
+
+        return None, [], f"Could not compute the calculation: {e}"
+
+    if not isinstance(result, pd.Series):
+
+        result = pd.Series(
+            [result] * len(df), index=df.index
+        )
+
+    warnings_list = []
+
+    inf_count = int(np.isinf(result).sum())
+
+    if inf_count > 0:
+
+        warnings_list.append(
+            f"{inf_count} row(s) involved division by zero and "
+            "were set to Inf/-Inf."
+        )
+
+    nan_count = int(result.isnull().sum())
+
+    if nan_count > 0:
+
+        warnings_list.append(
+            f"{nan_count} row(s) produced a missing/undefined "
+            "result because the source columns contain missing "
+            "values."
+        )
+
+    return result, warnings_list, None
+
+
+def add_calculated_column_from_builder(
+    df, column_name, left_operand, operator_symbol, right_operand
+):
+
+    """
+    Validates the new column name and the two operands, then
+    appends the calculated result as a new column.
+
+    Returns (new_df, warnings, error).
+    """
+
+    is_name_valid, cleaned_name, name_error = (
+        validate_new_column_name(column_name, df.columns.tolist())
+    )
+
+    if not is_name_valid:
+        return None, [], name_error
+
+    result, warnings_list, calc_error = (
+        calculate_column_from_operands(
+            df, left_operand, operator_symbol, right_operand
+        )
+    )
+
+    if calc_error:
+        return None, [], calc_error
+
+    new_df = df.copy()
+    new_df[cleaned_name] = result
+
+    return new_df, warnings_list, None
+
+
+# ============================================================
 # DYNAMIC EDA — COLUMN TYPE DETECTION
 # ============================================================
 #
@@ -3083,22 +3341,15 @@ if st.session_state.df is not None:
         st.divider()
 
         # ----------------------------------------------------
-        # CALCULATED COLUMN
+        # ADD COLUMN
         # ----------------------------------------------------
 
-        st.subheader(" Calculated Column")
+        st.subheader("Add Column")
 
         st.write(
-            "Create a new column using a formula based on "
-            "existing numerical columns."
-        )
-
-        st.info(
-            "Reference columns by their exact name (spaces are "
-            "fine). Supported operators: `+`  `-`  `*`  `/`  "
-            "`%`  `**`  and parentheses `()`. Examples: "
-            "`Unit Price * Quantity`, `Revenue - Cost`, "
-            "`(Sales - Cost) / Sales`."
+            "Add a new column to the dataset — either a blank "
+            "column with a default value, or a column "
+            "calculated from existing columns."
         )
 
         with st.expander("Available columns"):
@@ -3119,63 +3370,388 @@ if st.session_state.df is not None:
                 hide_index=True
             )
 
-        calc_col_name_input = st.text_input(
-            "New column name",
-            placeholder="Total Sales",
-            key="calc_col_name_input"
+        add_column_type = st.radio(
+            "Choose column type",
+            ["New Column", "Calculated Column"],
+            horizontal=True,
+            key="add_column_type"
         )
 
-        calc_formula_input = st.text_input(
-            "Formula",
-            placeholder="Unit Price * Quantity",
-            key="calc_formula_input"
-        )
+        # --------------------------------------------------
+        # METHOD A: NEW / BLANK COLUMN
+        # --------------------------------------------------
 
-        if st.button(
-            "Create Calculated Column",
-            use_container_width=True
-        ):
+        if add_column_type == "New Column":
 
-            new_df, calc_warnings, calc_error = (
-                create_calculated_column(
-                    df, calc_col_name_input, calc_formula_input
-                )
+            st.caption(
+                "Create a column filled with the same default "
+                "value in every row."
             )
 
-            if calc_error:
+            new_blank_col_name = st.text_input(
+                "New column name",
+                placeholder="Status",
+                key="new_blank_col_name"
+            )
 
-                st.error(calc_error)
+            blank_value_type = st.selectbox(
+                "Default value type",
+                ["Text", "Number", "Boolean"],
+                key="new_blank_value_type"
+            )
+
+            if blank_value_type == "Text":
+
+                blank_default_value = st.text_input(
+                    "Default value",
+                    placeholder="Pending",
+                    key="new_blank_value_text"
+                )
+
+            elif blank_value_type == "Number":
+
+                blank_default_value = st.number_input(
+                    "Default value",
+                    value=0.0,
+                    key="new_blank_value_number"
+                )
 
             else:
 
-                created_column_name = calc_col_name_input.strip()
+                blank_default_value = st.selectbox(
+                    "Default value",
+                    [True, False],
+                    key="new_blank_value_bool"
+                )
 
-                st.session_state.df = new_df
+            if st.button(
+                "Add Column",
+                use_container_width=True,
+                key="add_blank_column_button"
+            ):
 
-                reset_cleaning_state()
+                new_df, add_warnings, add_error = (
+                    add_blank_column(
+                        df, new_blank_col_name, blank_value_type,
+                        blank_default_value
+                    )
+                )
 
-                st.session_state.calc_col_result = {
-                    "column": created_column_name,
-                    "formula": calc_formula_input.strip(),
-                    "warnings": calc_warnings,
-                    "preview": new_df[
-                        [created_column_name]
-                    ].head(5).to_dict(orient="split"),
+                if add_error:
+
+                    st.error(add_error)
+
+                else:
+
+                    created_column_name = (
+                        new_blank_col_name.strip()
+                    )
+
+                    st.session_state.df = new_df
+
+                    reset_cleaning_state()
+
+                    st.session_state.calc_col_result = {
+                        "mode": "New Column",
+                        "column": created_column_name,
+                        "description": (
+                            f"default value = "
+                            f"{blank_default_value}"
+                        ),
+                        "warnings": add_warnings,
+                        "preview": new_df[
+                            [created_column_name]
+                        ].head(5).to_dict(orient="split"),
+                    }
+
+                    st.rerun()
+
+        # --------------------------------------------------
+        # METHOD B: CALCULATED COLUMN
+        # --------------------------------------------------
+
+        else:
+
+            formula_mode = st.radio(
+                "Formula mode",
+                ["Formula Builder", "Advanced Formula"],
+                horizontal=True,
+                key="calc_formula_mode"
+            )
+
+            # ----------------------------------------------
+            # FORMULA BUILDER (guided, no typing required)
+            # ----------------------------------------------
+
+            if formula_mode == "Formula Builder":
+
+                st.caption(
+                    "Pick two operands (a column or a fixed "
+                    "number) and an operator — no formula "
+                    "typing required."
+                )
+
+                builder_col_name = st.text_input(
+                    "New column name",
+                    placeholder="Total Sales",
+                    key="builder_col_name"
+                )
+
+                operand_col_1, operand_col_2, operand_col_3 = (
+                    st.columns([2, 1, 2])
+                )
+
+                with operand_col_1:
+
+                    left_kind = st.selectbox(
+                        "First operand",
+                        ["Column", "Constant"],
+                        key="builder_left_kind"
+                    )
+
+                    if left_kind == "Column":
+
+                        left_raw_value = st.selectbox(
+                            "Value",
+                            df.columns,
+                            key="builder_left_column"
+                        )
+
+                    else:
+
+                        left_raw_value = st.number_input(
+                            "Value",
+                            value=0.0,
+                            key="builder_left_constant"
+                        )
+
+                with operand_col_2:
+
+                    builder_operator = st.selectbox(
+                        "Operator",
+                        ["+", "-", "*", "/", "%", "**"],
+                        key="builder_operator"
+                    )
+
+                with operand_col_3:
+
+                    right_kind = st.selectbox(
+                        "Second operand",
+                        ["Column", "Constant"],
+                        key="builder_right_kind"
+                    )
+
+                    if right_kind == "Column":
+
+                        right_raw_value = st.selectbox(
+                            "Value",
+                            df.columns,
+                            key="builder_right_column"
+                        )
+
+                    else:
+
+                        right_raw_value = st.number_input(
+                            "Value",
+                            value=0.0,
+                            key="builder_right_constant"
+                        )
+
+                left_operand = {
+                    "kind": (
+                        "column" if left_kind == "Column"
+                        else "constant"
+                    ),
+                    "value": left_raw_value,
                 }
 
-                st.rerun()
+                right_operand = {
+                    "kind": (
+                        "column" if right_kind == "Column"
+                        else "constant"
+                    ),
+                    "value": right_raw_value,
+                }
 
-        # ----------------------------------------------------
-        # CALCULATED COLUMN RESULT (shown after creation)
-        # ----------------------------------------------------
+                formula_display = (
+                    f"{left_raw_value} {builder_operator} "
+                    f"{right_raw_value}"
+                )
+
+                st.write(
+                    "**Formula:** "
+                    f"{builder_col_name.strip() or 'New Column'}"
+                    f" = {formula_display}"
+                )
+
+                # Live preview, computed before anything is
+                # committed to the dataset.
+                (
+                    preview_result,
+                    preview_warnings,
+                    preview_error
+                ) = calculate_column_from_operands(
+                    df, left_operand, builder_operator,
+                    right_operand
+                )
+
+                if preview_error:
+
+                    st.warning(preview_error)
+
+                elif preview_result is not None and len(df) > 0:
+
+                    for warning_message in preview_warnings:
+                        st.info(warning_message)
+
+                    st.write("Preview (first 5 rows):")
+
+                    preview_df = pd.DataFrame(index=df.index)
+
+                    if left_kind == "Column":
+                        preview_df[str(left_raw_value)] = (
+                            df[left_raw_value]
+                        )
+
+                    if right_kind == "Column":
+                        preview_df[str(right_raw_value)] = (
+                            df[right_raw_value]
+                        )
+
+                    result_column_label = (
+                        builder_col_name.strip() or "Result"
+                    )
+
+                    preview_df[result_column_label] = (
+                        preview_result
+                    )
+
+                    st.dataframe(
+                        preview_df.head(5),
+                        use_container_width=True,
+                        hide_index=True
+                    )
+
+                if st.button(
+                    "Add Calculated Column",
+                    use_container_width=True,
+                    key="add_builder_column_button"
+                ):
+
+                    new_df, calc_warnings, calc_error = (
+                        add_calculated_column_from_builder(
+                            df, builder_col_name, left_operand,
+                            builder_operator, right_operand
+                        )
+                    )
+
+                    if calc_error:
+
+                        st.error(calc_error)
+
+                    else:
+
+                        created_column_name = (
+                            builder_col_name.strip()
+                        )
+
+                        st.session_state.df = new_df
+
+                        reset_cleaning_state()
+
+                        st.session_state.calc_col_result = {
+                            "mode": "Calculated Column",
+                            "column": created_column_name,
+                            "description": formula_display,
+                            "warnings": calc_warnings,
+                            "preview": new_df[
+                                [created_column_name]
+                            ].head(5).to_dict(orient="split"),
+                        }
+
+                        st.rerun()
+
+            # ----------------------------------------------
+            # ADVANCED FORMULA (free text, AST-safe)
+            # ----------------------------------------------
+
+            else:
+
+                st.info(
+                    "For advanced users: type a full formula "
+                    "using column names, numbers, and the "
+                    "operators `+` `-` `*` `/` `%` `**` and "
+                    "parentheses `()`. Reference columns by "
+                    "their exact name (spaces are fine), e.g. "
+                    "`Unit Price * Quantity`, "
+                    "`(Sales - Cost) / Sales`."
+                )
+
+                calc_col_name_input = st.text_input(
+                    "New column name",
+                    placeholder="Total Sales",
+                    key="calc_col_name_input"
+                )
+
+                calc_formula_input = st.text_input(
+                    "Formula",
+                    placeholder="Unit Price * Quantity",
+                    key="calc_formula_input"
+                )
+
+                if st.button(
+                    "Create Calculated Column",
+                    use_container_width=True,
+                    key="add_advanced_column_button"
+                ):
+
+                    new_df, calc_warnings, calc_error = (
+                        create_calculated_column(
+                            df, calc_col_name_input,
+                            calc_formula_input
+                        )
+                    )
+
+                    if calc_error:
+
+                        st.error(calc_error)
+
+                    else:
+
+                        created_column_name = (
+                            calc_col_name_input.strip()
+                        )
+
+                        st.session_state.df = new_df
+
+                        reset_cleaning_state()
+
+                        st.session_state.calc_col_result = {
+                            "mode": "Calculated Column",
+                            "column": created_column_name,
+                            "description": (
+                                calc_formula_input.strip()
+                            ),
+                            "warnings": calc_warnings,
+                            "preview": new_df[
+                                [created_column_name]
+                            ].head(5).to_dict(orient="split"),
+                        }
+
+                        st.rerun()
+
+        # --------------------------------------------------
+        # ADD COLUMN RESULT (shown after creation)
+        # --------------------------------------------------
 
         if st.session_state.calc_col_result is not None:
 
             calc_result = st.session_state.calc_col_result
 
             st.success(
-                f"Column '{calc_result['column']}' created "
-                f"successfully using: {calc_result['formula']}"
+                f"Column '{calc_result['column']}' added "
+                f"successfully ({calc_result['mode']}: "
+                f"{calc_result['description']})."
             )
 
             for warning_message in calc_result["warnings"]:
@@ -3203,7 +3779,6 @@ if st.session_state.df is not None:
                 st.session_state.calc_col_result = None
 
                 st.rerun()
-
 
         st.divider()
 
