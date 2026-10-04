@@ -75,6 +75,16 @@ if "ai_api_keys" not in st.session_state:
 if "ai_model" not in st.session_state:
     st.session_state.ai_model = "openai/gpt-oss-120b"
 
+# Target & problem-type detection (read later by any ML module)
+if "target_manual_override" not in st.session_state:
+    st.session_state.target_manual_override = False
+
+if "target_manual_file" not in st.session_state:
+    st.session_state.target_manual_file = None
+
+if "target_info" not in st.session_state:
+    st.session_state.target_info = None
+
 
 # ============================================================
 # HELPER FUNCTIONS
@@ -2773,6 +2783,831 @@ def plot_categorical_categorical_relationship(
 
 
 # ============================================================
+# TARGET COLUMN & PROBLEM TYPE DETECTION
+#
+# Pipeline (recommendation only - nothing here modifies data):
+#   detect_target_column()  -> ranks every column with
+#                              calculate_target_score() and
+#                              picks the most likely target.
+#   analyze_target_column() -> profiles whichever column is
+#                              the final target (auto or manual).
+#   detect_problem_type()   -> Classification vs Regression.
+#   generate_target_explanation() -> plain-language reason.
+#
+# All functions are pure (no Streamlit calls) so they can be
+# reused later by an AutoML / model-training module.
+# ============================================================
+
+# Names that strongly suggest "this is what we predict".
+_STRONG_TARGET_KEYWORDS = {
+    "target", "label", "labels", "class", "outcome", "output",
+    "diagnosis", "churn", "survived", "survival", "response",
+    "species", "sentiment", "fraud", "approved", "approval",
+    "attrition", "default", "dependent",
+}
+
+# Names that are often, but less reliably, prediction targets.
+_MEDIUM_TARGET_KEYWORDS = {
+    "price", "salary", "sales", "revenue", "profit", "cost",
+    "status", "result", "results", "grade", "rating", "score",
+    "purchased", "purchase", "quality", "converted", "readmitted",
+    "cancelled", "canceled", "wage", "charges",
+}
+
+# Name tokens that indicate an identifier / row index.
+_ID_NAME_TOKENS = {
+    "id", "ids", "uuid", "guid", "sno", "idx", "serial",
+    "srno", "rowid",
+}
+
+
+def _name_tokens(column_name):
+
+    """
+    Splits a column name into lowercase word tokens, handling
+    snake_case, spaces, dots and camelCase
+    (e.g. 'LoanStatus' -> ['loan', 'status']).
+    """
+
+    text = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", str(column_name))
+
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
+def _is_id_like_column(series, column_name):
+
+    """
+    Detects identifier/index columns from the column name and
+    (for reasonably large data) from the values themselves.
+
+    Returns (is_id_like, reason_or_None).
+    """
+
+    tokens = _name_tokens(column_name)
+
+    if tokens:
+
+        if tokens[0] == "unnamed":
+            return True, "unnamed index column"
+
+        if any(token in _ID_NAME_TOKENS for token in tokens):
+            return True, f"name '{column_name}' looks like an ID"
+
+        if tokens == ["index"]:
+            return True, "name looks like a row index"
+
+        if tokens[-2:] in (
+            ["s", "no"], ["sr", "no"],
+            ["serial", "no"], ["row", "no"]
+        ):
+            return True, f"name '{column_name}' looks like a serial number"
+
+    values = series.dropna()
+
+    # Value-based checks need enough rows to be meaningful.
+    if len(values) < 20:
+        return False, None
+
+    unique_ratio = values.nunique() / len(values)
+
+    if (
+        pd.api.types.is_numeric_dtype(values)
+        and not pd.api.types.is_bool_dtype(values)
+        and unique_ratio >= 0.99
+        and (values == values.round()).all()
+    ):
+
+        steps = np.diff(np.sort(values.unique()))
+
+        if len(steps) > 0 and (steps == 1).all():
+            return True, "values are a consecutive 1, 2, 3... sequence"
+
+    if (
+        not pd.api.types.is_numeric_dtype(values)
+        and unique_ratio >= 0.95
+    ):
+        return True, "almost every value is unique (identifier-like)"
+
+    return False, None
+
+
+def _target_numeric_values(series):
+
+    """
+    Returns (numeric_values, stored_as_text). numeric_values is
+    a non-null, finite numeric Series, or None when the column
+    isn't numeric. Columns stored as numeric text ("12", "3.5")
+    count as numeric when at least 95% of values convert.
+    """
+
+    if (
+        pd.api.types.is_bool_dtype(series)
+        or pd.api.types.is_datetime64_any_dtype(series)
+    ):
+        return None, False
+
+    non_null = series.dropna()
+
+    if non_null.empty:
+        return None, False
+
+    if pd.api.types.is_numeric_dtype(series):
+
+        values = non_null.replace([np.inf, -np.inf], np.nan).dropna()
+
+        return (values if not values.empty else None), False
+
+    try:
+        converted = pd.to_numeric(non_null, errors="coerce")
+    except (TypeError, ValueError):
+        return None, False
+
+    if converted.notnull().mean() >= 0.95:
+
+        values = converted.dropna().replace(
+            [np.inf, -np.inf], np.nan
+        ).dropna()
+
+        return (values if not values.empty else None), True
+
+    return None, False
+
+
+def _hashable_series(series):
+
+    """
+    Returns the series unchanged, or its string form when it
+    holds unhashable values (e.g. lists/dicts from JSON), so
+    nunique()/value_counts() can't crash target detection.
+    """
+
+    try:
+        series.nunique()
+        return series
+    except TypeError:
+        return series.astype(str)
+
+
+def _class_limit(non_null_count):
+
+    """
+    Adaptive upper bound on how many distinct values a numeric
+    column may have and still be considered class labels. It
+    grows slowly with dataset size (sqrt scaling) and is capped
+    at 20, instead of using one fixed threshold for all data.
+    """
+
+    return int(min(20, max(5, round(np.sqrt(non_null_count) / 2))))
+
+
+def calculate_target_score(df, column, text_columns=None, is_last=False):
+
+    """
+    Scores how likely `column` is to be the target/output.
+    Combines name keywords, data type, cardinality, missing
+    values, ID-likeness and position into one number.
+
+    Returns a dict with the column's profile, its total
+    'score', and 'reasons' / 'cautions' (human-readable
+    strings for positive / negative signals).
+    """
+
+    series = _hashable_series(df[column])
+
+    n_rows = len(df)
+    non_null = int(series.notnull().sum())
+    unique = int(series.nunique(dropna=True))
+
+    unique_pct = (unique / non_null * 100) if non_null else 0.0
+    missing_pct = ((n_rows - non_null) / n_rows * 100) if n_rows else 0.0
+
+    tokens = _name_tokens(column)
+
+    is_id, id_reason = _is_id_like_column(series, column)
+    is_boolean = _is_boolean_like_column(series)
+    numeric_values, _ = _target_numeric_values(series)
+
+    # Work out a simple "kind" for the column.
+    if is_boolean:
+        kind = "boolean"
+    elif pd.api.types.is_datetime64_any_dtype(series) or (
+        numeric_values is None
+        and not pd.api.types.is_numeric_dtype(series)
+        and _looks_like_datetime_strings(series, column)
+    ):
+        kind = "datetime"
+    elif numeric_values is not None:
+        kind = "numeric"
+    elif text_columns is not None and column in text_columns:
+        kind = "text"
+    else:
+        kind = "categorical"
+
+    points = []
+
+    # ---- Identifier / constant columns are never targets ----
+    if is_id:
+        points.append((-100, f"Looks like an ID/index ({id_reason})"))
+
+    if unique <= 1:
+        points.append((-100, "Contains a single constant value"))
+
+    # ---- Column-name keywords ----
+    strong_hits = [t for t in tokens if t in _STRONG_TARGET_KEYWORDS]
+    medium_hits = [t for t in tokens if t in _MEDIUM_TARGET_KEYWORDS]
+
+    if strong_hits or tokens == ["y"]:
+
+        hit = strong_hits[0] if strong_hits else "y"
+
+        points.append((
+            45,
+            f"Column name contains the target-like keyword '{hit}'"
+        ))
+
+    elif medium_hits:
+
+        points.append((
+            30,
+            "Column name indicates a possible prediction target "
+            f"('{medium_hits[0]}')"
+        ))
+
+    # ---- Data type / cardinality suitability ----
+    if kind == "boolean":
+
+        points.append((18, "Binary (two-value) column"))
+
+    elif kind == "categorical":
+
+        if unique == 2:
+            points.append((18, "Categorical with 2 classes"))
+        elif 3 <= unique <= 10:
+            points.append((15, f"Categorical with {unique} classes"))
+        elif 11 <= unique <= 20:
+            points.append((8, f"Categorical with {unique} classes"))
+        elif unique > 50:
+            points.append((
+                -25,
+                f"Too many distinct categories ({unique:,}) for a "
+                "typical target"
+            ))
+
+        if non_null >= 20 and unique_pct > 90:
+            points.append((-30, "Almost every value is unique"))
+
+    elif kind == "numeric":
+
+        if _is_year_like_column(series, column):
+            points.append((
+                -15, "Looks like a calendar year (usually a feature)"
+            ))
+        else:
+            points.append((12, "Numeric column suitable for prediction"))
+
+    elif kind == "text":
+
+        points.append((-40, "Free-text column"))
+
+    elif kind == "datetime":
+
+        points.append((-40, "Date/time column"))
+
+    # ---- Missing values ----
+    if missing_pct > 50:
+        points.append((-40, f"{missing_pct:.0f}% of values are missing"))
+    elif missing_pct > 20:
+        points.append((-20, f"{missing_pct:.0f}% of values are missing"))
+    elif missing_pct > 5:
+        points.append((-8, f"{missing_pct:.0f}% of values are missing"))
+    elif missing_pct > 0:
+        points.append((-missing_pct * 0.5, f"{missing_pct:.1f}% missing values"))
+
+    # ---- Position (weak signal) ----
+    if is_last:
+        points.append((8, "Last column (targets are often placed last)"))
+
+    score = float(sum(value for value, _ in points))
+
+    return {
+        "column": column,
+        "data_type": str(series.dtype),
+        "kind": kind,
+        "unique": unique,
+        "unique_pct": unique_pct,
+        "missing_pct": missing_pct,
+        "is_id": is_id,
+        "has_keyword": bool(strong_hits or medium_hits or tokens == ["y"]),
+        "is_categorical": kind in ("categorical", "boolean"),
+        "is_numeric": kind == "numeric",
+        "score": score,
+        "reasons": [text for value, text in points if value > 0],
+        "cautions": [text for value, text in points if value < 0],
+    }
+
+
+def detect_target_column(df):
+
+    """
+    Ranks every column by likelihood of being the target.
+
+    Returns a dict:
+      target_column - best candidate (or None on error)
+      confidence    - 'High' / 'Medium' / 'Low'
+      score         - the winning score
+      reasons       - why it was chosen (list of strings)
+      cautions      - concerns about the choice (list of strings)
+      ranking       - DataFrame of all columns, best first
+      error         - message when detection isn't possible
+
+    Confidence reflects both the winner's score and how far it
+    is ahead of the runner-up. It is a recommendation, never a
+    guarantee - the UI always lets the user override it.
+    """
+
+    result = {
+        "target_column": None,
+        "confidence": "Low",
+        "score": 0.0,
+        "reasons": [],
+        "cautions": [],
+        "ranking": pd.DataFrame(),
+        "error": None,
+    }
+
+    if df is None or df.shape[1] == 0:
+        result["error"] = "The dataset has no columns."
+        return result
+
+    if len(df) == 0:
+        result["error"] = "The dataset has no rows."
+        return result
+
+    text_columns = detect_text_columns(df)
+    last_column = df.columns[-1]
+
+    candidates = [
+        calculate_target_score(
+            df, column, text_columns, is_last=(column == last_column)
+        )
+        for column in df.columns
+    ]
+
+    # Best score first; on ties prefer the later column.
+    order = sorted(
+        range(len(candidates)),
+        key=lambda i: (-candidates[i]["score"], -i)
+    )
+
+    ranked = [candidates[i] for i in order]
+
+    best = ranked[0]
+
+    second_score = ranked[1]["score"] if len(ranked) > 1 else None
+    gap = (best["score"] - second_score) if second_score is not None else 0
+
+    if second_score is None or best["score"] < 25:
+        confidence = "Low"
+    elif best["score"] >= 45 and gap >= 15:
+        confidence = "High"
+    elif gap >= 5:
+        confidence = "Medium"
+    else:
+        confidence = "Low"
+
+    reasons = list(best["reasons"])
+
+    if not best["is_id"]:
+        reasons.append("Does not appear to be an ID column")
+
+    cautions = list(best["cautions"])
+
+    if len(df.columns) == 1:
+        cautions.append(
+            "Only one column exists, so there are no feature "
+            "columns left to predict from."
+        )
+
+    if not best["has_keyword"]:
+        cautions.append(
+            "No target-like keyword in the column name - please "
+            "verify this choice."
+        )
+
+    result.update({
+        "target_column": best["column"],
+        "confidence": confidence,
+        "score": best["score"],
+        "reasons": reasons,
+        "cautions": cautions,
+        "ranking": pd.DataFrame({
+            "Column": [c["column"] for c in ranked],
+            "Score": [round(c["score"], 1) for c in ranked],
+            "Type": [c["kind"] for c in ranked],
+            "Unique": [c["unique"] for c in ranked],
+            "Missing %": [round(c["missing_pct"], 1) for c in ranked],
+            "Looks like ID": [c["is_id"] for c in ranked],
+        }),
+    })
+
+    return result
+
+
+def analyze_target_column(df, target_column):
+
+    """
+    Profiles the chosen target column: data type, kind,
+    cardinality, missing values, ID-likeness, and class counts.
+
+    'unique_ratio' is unique values divided by NON-MISSING
+    values, so missing rows don't distort it.
+    """
+
+    series = _hashable_series(df[target_column])
+
+    n_rows = len(df)
+    missing = int(series.isnull().sum())
+    non_null = n_rows - missing
+    unique = int(series.nunique(dropna=True))
+
+    is_boolean = _is_boolean_like_column(series)
+    numeric_values, stored_as_text = _target_numeric_values(series)
+
+    is_datetime = (
+        pd.api.types.is_datetime64_any_dtype(series)
+        or (
+            numeric_values is None
+            and not is_boolean
+            and not pd.api.types.is_numeric_dtype(series)
+            and _looks_like_datetime_strings(series, target_column)
+        )
+    )
+
+    if is_boolean:
+        kind = "Boolean"
+    elif is_datetime:
+        kind = "Datetime"
+    elif numeric_values is not None:
+        kind = "Numeric"
+    else:
+        kind = "Categorical"
+
+    integer_valued = bool(
+        numeric_values is not None
+        and (numeric_values == numeric_values.round()).all()
+    )
+
+    value_set = None
+
+    if numeric_values is not None and unique <= 5:
+        value_set = set(numeric_values.unique().tolist())
+
+    is_id, id_reason = _is_id_like_column(series, target_column)
+
+    # Class counts are cheap and useful whenever the column has
+    # a manageable number of distinct values.
+    class_counts = None
+    min_class_count = None
+    max_class_pct = None
+
+    if 0 < unique <= 50 and non_null > 0:
+
+        counts = series.dropna().value_counts()
+
+        min_class_count = int(counts.min())
+        max_class_pct = float(counts.max() / non_null * 100)
+
+        class_counts = pd.DataFrame({
+            "Class": counts.index.astype(str),
+            "Count": counts.values,
+            "Percent": (counts.values / non_null * 100).round(2),
+        }).head(10)
+
+    return {
+        "target_column": target_column,
+        "data_type": str(series.dtype),
+        "kind": kind,
+        "rows": n_rows,
+        "non_null": non_null,
+        "missing": missing,
+        "missing_pct": (missing / n_rows * 100) if n_rows else 0.0,
+        "unique": unique,
+        "unique_ratio": (unique / non_null) if non_null else 0.0,
+        "is_numeric": kind == "Numeric",
+        "is_boolean": is_boolean,
+        "is_datetime": kind == "Datetime",
+        "integer_valued": integer_valued,
+        "stored_as_text": stored_as_text,
+        "value_set": value_set,
+        "is_id_like": is_id,
+        "id_reason": id_reason,
+        "class_counts": class_counts,
+        "min_class_count": min_class_count,
+        "max_class_pct": max_class_pct,
+    }
+
+
+def detect_problem_type(df, target_column, analysis=None):
+
+    """
+    Decides Classification vs Regression for the target using
+    dtype, cardinality, unique-value ratio and whether numeric
+    values look like continuous measurements or class labels.
+
+    Returns a dict with 'problem_type' ('Classification',
+    'Regression' or 'Undetermined'), 'confidence', 'case'
+    (an internal key used to pick the explanation text), and
+    'warnings' (things to fix before model training).
+    """
+
+    if analysis is None:
+        analysis = analyze_target_column(df, target_column)
+
+    a = analysis
+
+    warnings_list = []
+
+    def finish(problem_type, confidence, case):
+
+        # An ID-like column is rarely a sensible target, so never
+        # report high confidence for one.
+        if a["is_id_like"] and problem_type != "Undetermined":
+            confidence = "Low"
+
+        # Very small samples make any automatic guess unreliable.
+        if 0 < a["non_null"] < 10 and problem_type != "Undetermined":
+
+            confidence = "Low"
+
+            warnings_list.append(
+                f"Only {a['non_null']} non-missing rows - the "
+                "detected problem type may be unreliable."
+            )
+
+        return {
+            "problem_type": problem_type,
+            "confidence": confidence,
+            "case": case,
+            "warnings": warnings_list,
+        }
+
+    if a["missing"] > 0:
+
+        warnings_list.append(
+            f"The target contains {a['missing']:,} missing values "
+            f"({a['missing_pct']:.2f}%). They may need to be handled "
+            "before model training."
+        )
+
+    if a["is_id_like"]:
+
+        warnings_list.append(
+            f"This column looks like an ID/index ({a['id_reason']}) "
+            "and is not normally a good prediction target."
+        )
+
+    if a["non_null"] == 0:
+        return finish("Undetermined", "Low", "all_missing")
+
+    if a["unique"] <= 1:
+        return finish("Undetermined", "Low", "constant")
+
+    if a["is_datetime"]:
+        return finish("Undetermined", "Low", "datetime")
+
+    unique = a["unique"]
+    ratio = a["unique_ratio"]
+    limit = _class_limit(a["non_null"])
+
+    # ---- Boolean / binary label sets ----
+    is_binary_numeric = (
+        a["is_numeric"]
+        and unique == 2
+        and a["value_set"] in ({0, 1}, {-1, 1}, {1, 2})
+    )
+
+    if a["is_boolean"] or is_binary_numeric:
+
+        _add_class_warnings(a, warnings_list)
+
+        return finish("Classification", "High", "binary")
+
+    # ---- Text / categorical targets ----
+    if a["kind"] == "Categorical":
+
+        if unique > 50 or ratio > 0.5:
+
+            warnings_list.append(
+                f"This column has {unique:,} distinct categories, "
+                "which is unusually many for a classification "
+                "target. It may be free text or an identifier."
+            )
+
+            confidence = "Low"
+
+        elif unique <= 10:
+            confidence = "High"
+
+        else:
+            confidence = "Medium"
+
+        _add_class_warnings(a, warnings_list)
+
+        return finish("Classification", confidence, "categorical")
+
+    # ---- Numeric targets ----
+    if a["integer_valued"] and unique <= limit and ratio <= 0.2:
+
+        confidence = "High" if unique <= 5 and ratio <= 0.1 else "Medium"
+
+        if confidence == "Medium":
+
+            warnings_list.append(
+                "This numeric column has few whole-number values. "
+                "If it is a count or ordinal quantity rather than "
+                "class labels, choose Regression manually."
+            )
+
+        _add_class_warnings(a, warnings_list)
+
+        return finish("Classification", confidence, "numeric_labels")
+
+    if not a["integer_valued"] and unique <= limit:
+
+        return finish("Regression", "Medium", "numeric_few_decimals")
+
+    if unique > max(limit, 20) and ratio >= 0.05:
+        return finish("Regression", "High", "numeric_continuous")
+
+    return finish("Regression", "Medium", "numeric_continuous")
+
+
+def _add_class_warnings(analysis, warnings_list):
+
+    """Adds class-imbalance / rare-class warnings for classification."""
+
+    min_count = analysis["min_class_count"]
+
+    if min_count is None:
+        return
+
+    if min_count < 2:
+
+        warnings_list.append(
+            "Some classes have only 1 sample, which can break "
+            "train/test splitting. Consider merging or removing them."
+        )
+
+    elif (
+        analysis["unique"] <= 20
+        and analysis["max_class_pct"] is not None
+        and analysis["max_class_pct"] >= 90
+    ):
+
+        warnings_list.append(
+            f"The target is highly imbalanced (the largest class is "
+            f"{analysis['max_class_pct']:.1f}% of the data)."
+        )
+
+
+def generate_target_explanation(
+    df, target_column, problem_type, analysis=None, problem=None
+):
+
+    """
+    Builds a short, human-readable explanation of why the
+    target was classified as Classification or Regression.
+    """
+
+    if analysis is None:
+        analysis = analyze_target_column(df, target_column)
+
+    if problem is None:
+        problem = detect_problem_type(df, target_column, analysis)
+
+    a = analysis
+    name = f"`{target_column}`"
+    case = problem["case"]
+
+    class_labels = ""
+
+    if a["class_counts"] is not None:
+
+        labels = a["class_counts"]["Class"].tolist()[:6]
+
+        class_labels = ", ".join(f"`{label}`" for label in labels)
+
+        if a["unique"] > len(labels):
+            class_labels += ", ..."
+
+    if case == "all_missing":
+        return f"The target column {name} contains only missing values, so no problem type can be determined."
+
+    if case == "constant":
+        return f"The target column {name} contains a single constant value, so there is nothing to predict."
+
+    if case == "datetime":
+        return f"The target column {name} holds dates/times, which is not a typical classification or regression target."
+
+    if case == "binary":
+        return (
+            f"The target column {name} has exactly two possible values "
+            f"({class_labels}). Two-class targets represent discrete "
+            "outcomes, so this dataset is treated as a Classification "
+            "problem."
+        )
+
+    if case == "categorical":
+
+        if a["unique"] > 50 or a["unique_ratio"] > 0.5:
+            return (
+                f"The target column {name} is non-numeric, so it is "
+                "treated as Classification. However it has "
+                f"{a['unique']:,} distinct values, which is unusually "
+                "many for class labels - please double-check the choice."
+            )
+
+        return (
+            f"The target column {name} contains a small number of "
+            f"discrete categories ({class_labels}). Therefore, this "
+            "dataset is treated as a Classification problem."
+        )
+
+    if case == "numeric_labels":
+        return (
+            f"The target column {name} is numeric but contains only "
+            f"{a['unique']} distinct whole-number values ({class_labels}) "
+            f"repeated across {a['non_null']:,} rows. These values behave "
+            "like class labels, so the dataset is treated as a "
+            "Classification problem."
+        )
+
+    if case == "numeric_few_decimals":
+        return (
+            f"The target column {name} is numeric with decimal values "
+            f"({a['unique']} distinct values). Decimal measurements "
+            "usually represent a continuous quantity, so the dataset "
+            "is treated as a Regression problem."
+        )
+
+    return (
+        f"The target column {name} is numeric and contains "
+        f"{'a relatively large number of' if problem['confidence'] == 'High' else 'a fair number of'} "
+        f"unique values ({a['unique']:,} distinct values across "
+        f"{a['non_null']:,} rows, unique ratio {a['unique_ratio'] * 100:.2f}%). "
+        "This indicates that the target represents a continuous "
+        "numerical value, so the dataset is treated as a Regression "
+        "problem."
+    )
+
+
+def format_target_summary(analysis, problem):
+
+    """Formats the aligned plain-text analysis summary."""
+
+    a = analysis
+
+    rows = [
+        ("Target Column", str(a["target_column"])),
+        ("Target Data Type", a["kind"]),
+        ("Unique Values", f"{a['unique']:,}"),
+    ]
+
+    if problem["problem_type"] == "Classification" and a["class_counts"] is not None:
+
+        classes = ", ".join(a["class_counts"]["Class"].tolist()[:6])
+
+        if a["unique"] > 6:
+            classes += ", ..."
+
+        rows.append(("Classes", classes))
+
+    rows += [
+        ("Missing Values", f"{a['missing']:,} ({a['missing_pct']:.2f}%)"),
+        ("Unique Ratio", f"{a['unique_ratio'] * 100:.2f}%"),
+        ("Problem Type", problem["problem_type"]),
+        ("Confidence", problem["confidence"]),
+    ]
+
+    return "\n".join(f"{label:<20} : {value}" for label, value in rows)
+
+
+def _on_target_selection_change():
+
+    """Marks the target as manually chosen for the current file."""
+
+    st.session_state.target_manual_override = True
+    st.session_state.target_manual_file = st.session_state.file_name
+
+
+def _reset_target_to_detected():
+
+    """Returns to the automatically detected target column."""
+
+    st.session_state.target_manual_override = False
+
+
+# ============================================================
 # TITLE
 # ============================================================
 
@@ -3051,11 +3886,12 @@ if st.session_state.df is not None:
     # TABS
     # ========================================================
 
-    tab1, tab2, tab3 = st.tabs(
+    tab1, tab2, tab3, tab4 = st.tabs(
         [
             "Data",
             " Edit & Clean",
-            " EDA"
+            " EDA",
+            "🎯 Target & Problem Type"
         ]
     )
 
@@ -4855,6 +5691,229 @@ if st.session_state.df is not None:
                     "numerical column are required for this "
                     "analysis."
                 )
+
+
+    # ========================================================
+    # TAB 4 - TARGET & PROBLEM TYPE DETECTION
+    # (recommendation only; never modifies st.session_state.df)
+    # ========================================================
+
+    with tab4:
+
+        st.header("Target & Problem Type Detection")
+
+        st.caption(
+            "The app analyzes your current dataset and recommends "
+            "which column to predict and whether that is a "
+            "Classification or Regression problem. This is a "
+            "suggestion - you can change the target below. Your "
+            "data is never modified here."
+        )
+
+        if df.shape[1] == 0 or len(df) == 0:
+
+            st.error(
+                "The dataset has no rows or no columns, so a "
+                "target cannot be detected."
+            )
+
+        else:
+
+            detection = detect_target_column(df)
+
+            detected_target = detection["target_column"]
+
+            # A manual choice only applies to the file it was
+            # made for, and only while that column still exists.
+            if (
+                st.session_state.target_manual_override
+                and st.session_state.target_manual_file
+                != st.session_state.file_name
+            ):
+                st.session_state.target_manual_override = False
+
+            current_choice = st.session_state.get("target_column_select")
+
+            if (
+                st.session_state.target_manual_override
+                and current_choice not in df.columns
+            ):
+                st.session_state.target_manual_override = False
+
+            # Follow the automatic detection until the user
+            # picks a column themselves.
+            if not st.session_state.target_manual_override:
+                st.session_state["target_column_select"] = detected_target
+
+            # ------------------------------------------------
+            # AUTOMATIC DETECTION RESULT
+            # ------------------------------------------------
+
+            st.subheader("Automatic Detection")
+
+            st.markdown(
+                f"**Detected Target Column:** `{detected_target}`"
+            )
+
+            st.markdown(f"**Confidence:** {detection['confidence']}")
+
+            st.markdown("**Reason:**")
+
+            for reason in detection["reasons"]:
+                st.markdown(f"- {reason}")
+
+            for caution in detection["cautions"]:
+                st.warning(caution)
+
+            st.caption(
+                "Automatic detection is a best guess and can be "
+                "wrong - please confirm or change it below."
+            )
+
+            with st.expander("See how all columns were ranked"):
+
+                st.dataframe(
+                    detection["ranking"],
+                    use_container_width=True,
+                    hide_index=True
+                )
+
+            st.divider()
+
+            # ------------------------------------------------
+            # MANUAL CORRECTION
+            # ------------------------------------------------
+
+            selected_target = st.selectbox(
+                "Is this the correct target column? "
+                "Select the target column:",
+                df.columns.tolist(),
+                key="target_column_select",
+                on_change=_on_target_selection_change
+            )
+
+            if selected_target != detected_target:
+
+                st.info(
+                    f"You selected `{selected_target}` instead of "
+                    f"the detected `{detected_target}`. The analysis "
+                    "below uses your selection."
+                )
+
+                st.button(
+                    "Reset to detected target",
+                    key="reset_target_button",
+                    on_click=_reset_target_to_detected
+                )
+
+            # ------------------------------------------------
+            # ANALYSIS OF THE FINAL TARGET
+            # ------------------------------------------------
+
+            analysis = analyze_target_column(df, selected_target)
+
+            problem = detect_problem_type(df, selected_target, analysis)
+
+            explanation = generate_target_explanation(
+                df, selected_target, problem["problem_type"],
+                analysis, problem
+            )
+
+            # Stored so a future AutoML / model-training module
+            # can read the final decision.
+            st.session_state.target_info = {
+                "target_column": selected_target,
+                "problem_type": problem["problem_type"],
+                "confidence": problem["confidence"],
+                "target_analysis": analysis,
+                "auto_detected_column": detected_target,
+                "manually_selected": (
+                    selected_target != detected_target
+                ),
+            }
+
+            st.subheader("Target & Problem Type")
+
+            metric_row_1 = st.columns(4)
+
+            with metric_row_1[0]:
+                st.metric("Target Column", str(selected_target))
+
+            with metric_row_1[1]:
+                st.metric("Problem Type", problem["problem_type"])
+
+            with metric_row_1[2]:
+                st.metric("Confidence", problem["confidence"])
+
+            with metric_row_1[3]:
+                st.metric("Target Data Type", analysis["data_type"])
+
+            metric_row_2 = st.columns(4)
+
+            with metric_row_2[0]:
+                st.metric("Unique Values", f"{analysis['unique']:,}")
+
+            with metric_row_2[1]:
+                st.metric("Rows", f"{analysis['rows']:,}")
+
+            with metric_row_2[2]:
+                st.metric(
+                    "Unique Ratio",
+                    f"{analysis['unique_ratio'] * 100:.2f}%"
+                )
+
+            with metric_row_2[3]:
+                st.metric(
+                    "Missing Values",
+                    f"{analysis['missing']:,} "
+                    f"({analysis['missing_pct']:.2f}%)"
+                )
+
+            st.markdown("**Reason**")
+
+            st.info(explanation)
+
+            for warning_message in problem["warnings"]:
+                st.warning(warning_message)
+
+            if (
+                problem["problem_type"] == "Classification"
+                and analysis["class_counts"] is not None
+            ):
+
+                with st.expander("Class distribution"):
+
+                    st.dataframe(
+                        analysis["class_counts"],
+                        use_container_width=True,
+                        hide_index=True
+                    )
+
+            st.subheader("Analysis Summary")
+
+            st.code(
+                format_target_summary(analysis, problem),
+                language=None
+            )
+
+            if problem["problem_type"] == "Classification":
+
+                st.caption(
+                    "Suggested model families: Logistic Regression, "
+                    "Decision Tree, Random Forest, XGBoost, etc. "
+                    "(model training is not part of this step)."
+                )
+
+            elif problem["problem_type"] == "Regression":
+
+                st.caption(
+                    "Suggested model families: Linear Regression, "
+                    "Decision Tree Regressor, Random Forest "
+                    "Regressor, XGBoost Regressor, etc. (model "
+                    "training is not part of this step)."
+                )
+
+
 # ============================================================
 # NO DATA MESSAGE
 # ============================================================
