@@ -75,12 +75,28 @@ if "ai_api_keys" not in st.session_state:
 if "ai_model" not in st.session_state:
     st.session_state.ai_model = "openai/gpt-oss-120b"
 
-# Target & problem-type detection (read later by any ML module)
-if "target_manual_override" not in st.session_state:
-    st.session_state.target_manual_override = False
+# Target & problem-type detection (read later by any ML module).
+# target_selection_mode / target_manual_column are widget-backed
+# (set via their `key=` in the UI), so they persist across
+# reruns on their own. The rest are recalculated every run from
+# whichever column is currently active.
+if "target_selection_mode" not in st.session_state:
+    st.session_state.target_selection_mode = "Automatic"
 
-if "target_manual_file" not in st.session_state:
-    st.session_state.target_manual_file = None
+if "target_manual_column" not in st.session_state:
+    st.session_state.target_manual_column = None
+
+if "target_auto_column" not in st.session_state:
+    st.session_state.target_auto_column = None
+
+if "target_active_column" not in st.session_state:
+    st.session_state.target_active_column = None
+
+if "target_problem_type" not in st.session_state:
+    st.session_state.target_problem_type = None
+
+if "target_analysis" not in st.session_state:
+    st.session_state.target_analysis = None
 
 if "target_info" not in st.session_state:
     st.session_state.target_info = None
@@ -3592,21 +3608,6 @@ def format_target_summary(analysis, problem):
     return "\n".join(f"{label:<20} : {value}" for label, value in rows)
 
 
-def _on_target_selection_change():
-
-    """Marks the target as manually chosen for the current file."""
-
-    st.session_state.target_manual_override = True
-    st.session_state.target_manual_file = st.session_state.file_name
-
-
-def _reset_target_to_detected():
-
-    """Returns to the automatically detected target column."""
-
-    st.session_state.target_manual_override = False
-
-
 # ============================================================
 # TITLE
 # ============================================================
@@ -3639,7 +3640,7 @@ with st.sidebar:
 
     if st.button(
         " Reset Application",
-        use_container_width=True
+        width="stretch"
     ):
 
         st.session_state.df = None
@@ -3891,7 +3892,7 @@ if st.session_state.df is not None:
             "Data",
             " Edit & Clean",
             " EDA",
-            "🎯 Target & Problem Type"
+            "Target & Problem Type"
         ]
     )
 
@@ -3912,7 +3913,7 @@ if st.session_state.df is not None:
 
         st.dataframe(
             df,
-            use_container_width=True,
+            width="stretch",
             height=400
         )
 
@@ -3938,7 +3939,7 @@ if st.session_state.df is not None:
 
         st.dataframe(
             info_df,
-            use_container_width=True,
+            width="stretch",
             hide_index=True
         )
 
@@ -3948,7 +3949,7 @@ if st.session_state.df is not None:
             df.describe(
                 include="all"
             ).transpose(),
-            use_container_width=True
+            width="stretch"
         )
 
 
@@ -3973,14 +3974,14 @@ if st.session_state.df is not None:
 
         edited_df = st.data_editor(
             df,
-            use_container_width=True,
+            width="stretch",
             num_rows="dynamic",
             key="data_editor"
         )
 
         if st.button(
             " Apply Cell/Row Edits",
-            use_container_width=True
+            width="stretch"
         ):
 
             st.session_state.df = edited_df.copy()
@@ -4009,7 +4010,7 @@ if st.session_state.df is not None:
 
         if st.button(
             "Delete Selected Columns",
-            use_container_width=True
+            width="stretch"
         ):
 
             if not columns_to_delete:
@@ -4061,7 +4062,7 @@ if st.session_state.df is not None:
 
         if st.button(
             "Delete Selected Rows",
-            use_container_width=True
+            width="stretch"
         ):
 
             if not row_input.strip():
@@ -4132,7 +4133,7 @@ if st.session_state.df is not None:
 
         if st.button(
             "Rename Column",
-            use_container_width=True
+            width="stretch"
         ):
 
             if not new_column_name.strip():
@@ -4202,7 +4203,7 @@ if st.session_state.df is not None:
 
             st.dataframe(
                 column_types,
-                use_container_width=True,
+                width="stretch",
                 hide_index=True
             )
 
@@ -4262,7 +4263,7 @@ if st.session_state.df is not None:
 
             if st.button(
                 "Add Column",
-                use_container_width=True,
+                width="stretch",
                 key="add_blank_column_button"
             ):
 
@@ -4464,13 +4465,13 @@ if st.session_state.df is not None:
 
                     st.dataframe(
                         preview_df.head(5),
-                        use_container_width=True,
+                        width="stretch",
                         hide_index=True
                     )
 
                 if st.button(
                     "Add Calculated Column",
-                    use_container_width=True,
+                    width="stretch",
                     key="add_builder_column_button"
                 ):
 
@@ -4537,7 +4538,7 @@ if st.session_state.df is not None:
 
                 if st.button(
                     "Create Calculated Column",
-                    use_container_width=True,
+                    width="stretch",
                     key="add_advanced_column_button"
                 ):
 
@@ -4602,13 +4603,13 @@ if st.session_state.df is not None:
                     preview_data["data"],
                     columns=preview_data["columns"]
                 ),
-                use_container_width=True,
+                width="stretch",
                 hide_index=True
             )
 
             if st.button(
                 "Dismiss Preview",
-                use_container_width=True,
+                width="stretch",
                 key="dismiss_calc_col_preview"
             ):
 
@@ -4638,14 +4639,14 @@ if st.session_state.df is not None:
 
             run_detection = st.button(
                 " Detect Issues",
-                use_container_width=True
+                width="stretch"
             )
 
         with clear_col:
 
             clear_results = st.button(
                 "Clear",
-                use_container_width=True
+                width="stretch"
             )
 
         if run_detection:
@@ -4758,7 +4759,7 @@ if st.session_state.df is not None:
 
                 if st.button(
                     " Apply Selected Changes",
-                    use_container_width=True,
+                    width="stretch",
                     type="primary"
                 ):
 
@@ -4822,7 +4823,7 @@ if st.session_state.df is not None:
 
                 st.dataframe(
                     pd.DataFrame(summary_data["changes"]),
-                    use_container_width=True,
+                    width="stretch",
                     hide_index=True
                 )
 
@@ -4835,7 +4836,7 @@ if st.session_state.df is not None:
 
             if st.button(
                 "Dismiss Summary",
-                use_container_width=True
+                width="stretch"
             ):
 
                 st.session_state.clean_summary = None
@@ -4858,7 +4859,7 @@ if st.session_state.df is not None:
 
         if st.button(
             "Reset to Original Dataset",
-            use_container_width=True
+            width="stretch"
         ):
 
             st.session_state.df = (
@@ -4891,7 +4892,7 @@ if st.session_state.df is not None:
             data=csv_data,
             file_name="cleaned_data.csv",
             mime="text/csv",
-            use_container_width=True
+            width="stretch"
         )
 
 
@@ -4993,14 +4994,14 @@ if st.session_state.df is not None:
         with generate_col:
             generate_clicked = st.button(
                 "Generate AI Insights",
-                use_container_width=True,
+                width="stretch",
                 key="generate_ai_insights_button",
             )
 
         with clear_col:
             if st.button(
                 "Clear",
-                use_container_width=True,
+                width="stretch",
                 key="clear_ai_insights_button",
             ):
                 st.session_state.ai_eda_summary = None
@@ -5313,7 +5314,7 @@ if st.session_state.df is not None:
 
                     st.dataframe(
                         viz["top_values"].rename("Count"),
-                        use_container_width=True
+                        width="stretch"
                     )
 
             st.divider()
@@ -5581,7 +5582,7 @@ if st.session_state.df is not None:
 
                     if st.button(
                         "Generate Pairplot",
-                        use_container_width=True
+                        width="stretch"
                     ):
 
                         if hue_choice != "None":
@@ -5700,14 +5701,14 @@ if st.session_state.df is not None:
 
     with tab4:
 
-        st.header("Target & Problem Type Detection")
+        st.header("Target Column & Problem Type Detection")
 
         st.caption(
-            "The app analyzes your current dataset and recommends "
-            "which column to predict and whether that is a "
-            "Classification or Regression problem. This is a "
-            "suggestion - you can change the target below. Your "
-            "data is never modified here."
+            "The system recommends which column to predict and "
+            "whether that is a Classification or Regression "
+            "problem. You can keep that recommendation or choose "
+            "your own target column - your data is never modified "
+            "here."
         )
 
         if df.shape[1] == 0 or len(df) == 0:
@@ -5719,43 +5720,28 @@ if st.session_state.df is not None:
 
         else:
 
+            # --------------------------------------------------
+            # 1-2. AUTOMATIC DETECTION (always shown, regardless
+            # of the selection mode, so the user can compare it
+            # against their own choice).
+            # --------------------------------------------------
+
             detection = detect_target_column(df)
 
             detected_target = detection["target_column"]
 
-            # A manual choice only applies to the file it was
-            # made for, and only while that column still exists.
-            if (
-                st.session_state.target_manual_override
-                and st.session_state.target_manual_file
-                != st.session_state.file_name
-            ):
-                st.session_state.target_manual_override = False
+            st.session_state.target_auto_column = detected_target
 
-            current_choice = st.session_state.get("target_column_select")
-
-            if (
-                st.session_state.target_manual_override
-                and current_choice not in df.columns
-            ):
-                st.session_state.target_manual_override = False
-
-            # Follow the automatic detection until the user
-            # picks a column themselves.
-            if not st.session_state.target_manual_override:
-                st.session_state["target_column_select"] = detected_target
-
-            # ------------------------------------------------
-            # AUTOMATIC DETECTION RESULT
-            # ------------------------------------------------
-
-            st.subheader("Automatic Detection")
+            st.subheader("1. Automatically Detected Target Column")
 
             st.markdown(
-                f"**Detected Target Column:** `{detected_target}`"
+                f"**Automatically Detected Target Column:** "
+                f"`{detected_target}`"
             )
 
-            st.markdown(f"**Confidence:** {detection['confidence']}")
+            st.markdown(
+                f"**Detection Confidence:** {detection['confidence']}"
+            )
 
             st.markdown("**Reason:**")
 
@@ -5767,77 +5753,155 @@ if st.session_state.df is not None:
 
             st.caption(
                 "Automatic detection is a best guess and can be "
-                "wrong - please confirm or change it below."
+                "wrong - the system does not assume it is always "
+                "correct."
             )
 
             with st.expander("See how all columns were ranked"):
 
                 st.dataframe(
                     detection["ranking"],
-                    use_container_width=True,
+                    width="stretch",
                     hide_index=True
                 )
 
             st.divider()
 
-            # ------------------------------------------------
-            # MANUAL CORRECTION
-            # ------------------------------------------------
+            # --------------------------------------------------
+            # 3-4. SELECTION MODE + MANUAL DROPDOWN
+            # --------------------------------------------------
 
-            selected_target = st.selectbox(
-                "Is this the correct target column? "
-                "Select the target column:",
-                df.columns.tolist(),
-                key="target_column_select",
-                on_change=_on_target_selection_change
+            st.subheader("2. Choose Target Selection Mode")
+
+            # Keep the manually selected column valid: if it was
+            # never set, or no longer exists (deleted, renamed,
+            # or a new dataset was uploaded), fall back to the
+            # automatic recommendation so the dropdown below
+            # always has a legal starting value.
+            manual_was_invalid = (
+                st.session_state.target_manual_column is not None
+                and st.session_state.target_manual_column
+                not in df.columns
             )
 
-            if selected_target != detected_target:
+            if (
+                st.session_state.target_manual_column is None
+                or manual_was_invalid
+            ):
+                st.session_state.target_manual_column = detected_target
 
-                st.info(
-                    f"You selected `{selected_target}` instead of "
-                    f"the detected `{detected_target}`. The analysis "
-                    "below uses your selection."
+            selection_mode = st.radio(
+                "How should the target column be chosen?",
+                ["Automatic", "Manual"],
+                key="target_selection_mode",
+                horizontal=True,
+                help=(
+                    "Automatic: use the system's recommended "
+                    "target column. Manual: choose your own "
+                    "target column from a dropdown."
+                )
+            )
+
+            if selection_mode == "Manual":
+
+                if manual_was_invalid:
+
+                    st.info(
+                        "Your previous manual target selection is "
+                        "no longer available in this dataset (the "
+                        "column may have been deleted, renamed, "
+                        "or a new dataset was uploaded). Defaulting "
+                        "to the automatically detected target - "
+                        "choose a different one below if needed."
+                    )
+
+                st.markdown("**Choose Your Target Column:**")
+
+                manual_target = st.selectbox(
+                    "Target column",
+                    df.columns.tolist(),
+                    key="target_manual_column",
+                    label_visibility="collapsed"
                 )
 
-                st.button(
-                    "Reset to detected target",
-                    key="reset_target_button",
-                    on_click=_reset_target_to_detected
+                active_target = manual_target
+
+            else:
+
+                active_target = detected_target
+
+                st.caption(
+                    "Using the system's recommendation: "
+                    f"`{detected_target}`. Switch to Manual to "
+                    "choose a different target column (your last "
+                    "manual choice, if any, is remembered)."
                 )
 
-            # ------------------------------------------------
-            # ANALYSIS OF THE FINAL TARGET
-            # ------------------------------------------------
+            st.divider()
 
-            analysis = analyze_target_column(df, selected_target)
+            # --------------------------------------------------
+            # 5. FINAL SELECTED TARGET
+            # --------------------------------------------------
 
-            problem = detect_problem_type(df, selected_target, analysis)
+            st.subheader("3. Final Selected Target")
+
+            is_manual_active = (
+                selection_mode == "Manual"
+                and active_target != detected_target
+            )
+
+            if is_manual_active:
+
+                st.markdown(
+                    f"**Active Target (used for analysis):** "
+                    f"`{active_target}` — manually selected, "
+                    f"overriding the automatic recommendation "
+                    f"(`{detected_target}`)."
+                )
+
+            else:
+
+                st.markdown(
+                    f"**Active Target (used for analysis):** "
+                    f"`{active_target}` — matches the automatic "
+                    "recommendation."
+                )
+
+            # --------------------------------------------------
+            # 6-7. PROBLEM TYPE + STATISTICS FOR THE FINAL TARGET
+            # --------------------------------------------------
+
+            analysis = analyze_target_column(df, active_target)
+
+            problem = detect_problem_type(df, active_target, analysis)
 
             explanation = generate_target_explanation(
-                df, selected_target, problem["problem_type"],
+                df, active_target, problem["problem_type"],
                 analysis, problem
             )
 
-            # Stored so a future AutoML / model-training module
-            # can read the final decision.
+            # Session state, kept in sync with whichever column
+            # is actually active, for a later AutoML module.
+            st.session_state.target_active_column = active_target
+            st.session_state.target_problem_type = problem["problem_type"]
+            st.session_state.target_analysis = analysis
+
             st.session_state.target_info = {
-                "target_column": selected_target,
+                "target_column": active_target,
                 "problem_type": problem["problem_type"],
                 "confidence": problem["confidence"],
                 "target_analysis": analysis,
+                "selection_mode": selection_mode,
                 "auto_detected_column": detected_target,
-                "manually_selected": (
-                    selected_target != detected_target
-                ),
+                "manually_selected": is_manual_active,
             }
 
-            st.subheader("Target & Problem Type")
+            st.subheader("4. Classification / Regression Result")
 
             metric_row_1 = st.columns(4)
 
             with metric_row_1[0]:
-                st.metric("Target Column", str(selected_target))
+                st.metric("Target Column", str(active_target))
 
             with metric_row_1[1]:
                 st.metric("Problem Type", problem["problem_type"])
@@ -5873,6 +5937,10 @@ if st.session_state.df is not None:
 
             st.info(explanation)
 
+            # --------------------------------------------------
+            # 8. WARNINGS
+            # --------------------------------------------------
+
             for warning_message in problem["warnings"]:
                 st.warning(warning_message)
 
@@ -5885,7 +5953,7 @@ if st.session_state.df is not None:
 
                     st.dataframe(
                         analysis["class_counts"],
-                        use_container_width=True,
+                        width="stretch",
                         hide_index=True
                     )
 
@@ -5911,6 +5979,113 @@ if st.session_state.df is not None:
                     "Decision Tree Regressor, Random Forest "
                     "Regressor, XGBoost Regressor, etc. (model "
                     "training is not part of this step)."
+                )
+
+            # -----------------------------------------------
+            # MACHINE LEARNING MODEL SELECTION
+            # -----------------------------------------------
+
+            st.divider()
+
+            st.subheader("Machine Learning Model Selection")
+
+            st.caption(
+                "Choose one or more algorithms to train on the "
+                "target column selected above. The choice is "
+                "stored in the session state so a training "
+                "module can read it."
+            )
+
+            prob_type_options = ["Classification", "Regression"]
+
+            try:
+                prob_default_idx = prob_type_options.index(
+                    problem["problem_type"]
+                )
+            except ValueError:
+                prob_default_idx = 0
+
+            selected_problem_type = st.selectbox(
+                "Problem Type:",
+                options=prob_type_options,
+                index=prob_default_idx,
+                key="selected_problem_type",
+                help=(
+                    "Automatically determined from the target "
+                    "column's data type and unique values. "
+                    "Override it here if the detection is wrong."
+                )
+            )
+
+            if selected_problem_type == "Classification":
+
+                model_options = [
+                    "Random Forest Classifier",
+                    "Extra Trees Classifier",
+                    "Decision Tree Classifier",
+                    "Gradient Boosting Classifier",
+                    "Logistic Regression",
+                    "Support Vector Machine (SVM)",
+                    "K-Nearest Neighbors (KNN)",
+                    "Gaussian Naive Bayes"
+                ]
+
+            else:
+
+                model_options = [
+                    "Random Forest Regressor",
+                    "Extra Trees Regressor",
+                    "Decision Tree Regressor",
+                    "Gradient Boosting Regressor",
+                    "Linear Regression",
+                    "Support Vector Regressor (SVR)",
+                    "Ridge Regression",
+                    "Lasso Regression",
+                    "K-Nearest Neighbors (KNN) Regressor"
+                ]
+
+            if "selected_models" not in st.session_state:
+                st.session_state.selected_models = []
+
+            if not any(
+                model in model_options
+                for model in st.session_state.selected_models
+            ):
+                st.session_state.selected_models = (
+                    model_options[:1]
+                )
+
+            selected_models = st.multiselect(
+                "Select Model(s):",
+                options=model_options,
+                key="selected_models"
+            )
+
+            # Saved for a future model-training / evaluation tab.
+            # The variable in scope here is `active_target`
+            # (the manually chosen column in Manual mode, or the
+            # automatic recommendation otherwise).
+            st.session_state.selected_target = active_target
+
+            # The problem-type dropdown above can override the
+            # detected value, so keep the stored problem type in
+            # sync with what the user actually chose.
+            st.session_state.target_problem_type = (
+                selected_problem_type
+            )
+
+            if selected_models:
+
+                st.success(
+                    f"Ready for **{selected_problem_type}** "
+                    f"modeling with: **{', '.join(selected_models)}**"
+                )
+
+            else:
+
+                st.warning(
+                    "Please select at least one machine learning "
+                    "model to proceed."
                 )
 
 
