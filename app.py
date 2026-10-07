@@ -4,6 +4,29 @@ import numpy as np
 import matplotlib.pyplot as plt
 import seaborn as sns
 
+from sklearn.model_selection import train_test_split
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.impute import SimpleImputer
+from sklearn.preprocessing import StandardScaler, OneHotEncoder
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.ensemble import (
+    RandomForestClassifier, ExtraTreesClassifier,
+    GradientBoostingClassifier,
+    RandomForestRegressor, ExtraTreesRegressor,
+    GradientBoostingRegressor
+)
+from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
+from sklearn.linear_model import (
+    LogisticRegression, LinearRegression, Ridge, Lasso
+)
+from sklearn.svm import SVC, SVR
+from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
+from sklearn.naive_bayes import GaussianNB
+from sklearn.metrics import (
+    accuracy_score, mean_squared_error, r2_score, confusion_matrix
+)
+
 import ast
 import re
 import operator
@@ -100,6 +123,19 @@ if "target_analysis" not in st.session_state:
 
 if "target_info" not in st.session_state:
     st.session_state.target_info = None
+
+# Train/Test pipeline results (Target & Modeling tab only).
+if "trained_models" not in st.session_state:
+    st.session_state.trained_models = {}
+
+if "predictions_store" not in st.session_state:
+    st.session_state.predictions_store = {}
+
+if "y_test" not in st.session_state:
+    st.session_state.y_test = None
+
+if "model_problem_type" not in st.session_state:
+    st.session_state.model_problem_type = None
 
 
 # ============================================================
@@ -3889,13 +3925,12 @@ if st.session_state.df is not None:
 
     tab1, tab2, tab3, tab4 = st.tabs(
         [
-            "Data",
+            " Dataset",
             " Edit & Clean",
-            " EDA",
-            "Target & Problem Type"
+            " Exploratory Data Analysis",
+            " Target & Modeling",
         ]
     )
-
 
     # ========================================================
     # TAB 1 - DATA
@@ -6087,6 +6122,346 @@ if st.session_state.df is not None:
                     "Please select at least one machine learning "
                     "model to proceed."
                 )
+
+            # -------------------------------------------
+            # TRAIN / TEST PIPELINE
+            # Uses the target column and problem type
+            # resolved above - no re-asking the user.
+            # -------------------------------------------
+
+            st.divider()
+
+            submit_clicked = st.button(
+                " Submit & Run Train-Test Pipeline",
+                type="primary",
+                key="submit_pipeline_btn",
+                disabled=not selected_models
+            )
+
+            if submit_clicked:
+
+                try:
+
+                    with st.spinner(
+                        "Processing data, training models, "
+                        "and testing..."
+                    ):
+
+                        X = df.drop(columns=[active_target])
+                        y = df[active_target]
+
+                        numeric_cols = X.select_dtypes(
+                            include=["int64", "float64",
+                                     "int32", "float32"]
+                        ).columns.tolist()
+
+                        categorical_cols = X.select_dtypes(
+                            include=["object", "category", "bool"]
+                        ).columns.tolist()
+
+                        text_cols = []
+
+                        for col in categorical_cols.copy():
+
+                            if X[col].dtype == "object":
+
+                                avg_len = (
+                                    X[col].astype(str)
+                                    .str.len().mean()
+                                )
+
+                                unique_ratio = (
+                                    X[col].nunique() / len(X)
+                                    if len(X) > 0 else 0
+                                )
+
+                                if (
+                                    avg_len > 30
+                                    or (
+                                        unique_ratio > 0.5
+                                        and X[col].nunique() > 10
+                                    )
+                                ):
+                                    text_cols.append(col)
+                                    categorical_cols.remove(col)
+
+                        transformers = []
+
+                        if numeric_cols:
+                            transformers.append((
+                                "num",
+                                Pipeline([
+                                    ("imputer", SimpleImputer(
+                                        strategy="median"
+                                    )),
+                                    ("scaler", StandardScaler())
+                                ]),
+                                numeric_cols
+                            ))
+
+                        if categorical_cols:
+                            transformers.append((
+                                "cat",
+                                Pipeline([
+                                    ("imputer", SimpleImputer(
+                                        strategy="constant",
+                                        fill_value="missing"
+                                    )),
+                                    ("onehot", OneHotEncoder(
+                                        handle_unknown="ignore",
+                                        sparse_output=False
+                                    ))
+                                ]),
+                                categorical_cols
+                            ))
+
+                        if text_cols:
+
+                            for t_col in text_cols:
+
+                                transformers.append((
+                                    "text_" + t_col,
+                                    Pipeline([
+                                        ("imputer", SimpleImputer(
+                                            strategy="constant",
+                                            fill_value=""
+                                        )),
+                                        ("tfidf", TfidfVectorizer(
+                                            max_features=1000,
+                                            stop_words="english"
+                                        ))
+                                    ]),
+                                    t_col
+                                ))
+
+                        preprocessor = ColumnTransformer(
+                            transformers=transformers,
+                            remainder="drop"
+                        )
+
+                        X_train, X_test, y_train, y_test = (
+                            train_test_split(
+                                X, y, test_size=0.2,
+                                random_state=42
+                            )
+                        )
+
+                        X_train_processed = (
+                            preprocessor.fit_transform(X_train)
+                        )
+                        X_test_processed = preprocessor.transform(
+                            X_test
+                        )
+
+                        X_train_dense = (
+                            X_train_processed.toarray()
+                            if hasattr(X_train_processed, "toarray")
+                            else np.array(X_train_processed)
+                        )
+                        X_test_dense = (
+                            X_test_processed.toarray()
+                            if hasattr(X_test_processed, "toarray")
+                            else np.array(X_test_processed)
+                        )
+
+                        model_builders = {
+                            "Random Forest Classifier":
+                                lambda: RandomForestClassifier(
+                                    random_state=42),
+                            "Extra Trees Classifier":
+                                lambda: ExtraTreesClassifier(
+                                    random_state=42),
+                            "Decision Tree Classifier":
+                                lambda: DecisionTreeClassifier(
+                                    random_state=42),
+                            "Gradient Boosting Classifier":
+                                lambda: GradientBoostingClassifier(
+                                    random_state=42),
+                            "Logistic Regression":
+                                lambda: LogisticRegression(
+                                    random_state=42, max_iter=1000),
+                            "Support Vector Machine (SVM)":
+                                lambda: SVC(random_state=42),
+                            "K-Nearest Neighbors (KNN)":
+                                lambda: KNeighborsClassifier(),
+                            "Gaussian Naive Bayes":
+                                lambda: GaussianNB(),
+                            "Random Forest Regressor":
+                                lambda: RandomForestRegressor(
+                                    random_state=42),
+                            "Extra Trees Regressor":
+                                lambda: ExtraTreesRegressor(
+                                    random_state=42),
+                            "Decision Tree Regressor":
+                                lambda: DecisionTreeRegressor(
+                                    random_state=42),
+                            "Gradient Boosting Regressor":
+                                lambda: GradientBoostingRegressor(
+                                    random_state=42),
+                            "Linear Regression":
+                                lambda: LinearRegression(),
+                            "Support Vector Regressor (SVR)":
+                                lambda: SVR(),
+                            "Ridge Regression":
+                                lambda: Ridge(random_state=42),
+                            "Lasso Regression":
+                                lambda: Lasso(random_state=42),
+                            "K-Nearest Neighbors (KNN) Regressor":
+                                lambda: KNeighborsRegressor(),
+                        }
+
+                        trained_models = {}
+                        results_summary = []
+                        predictions_store = {}
+                        skipped_models = []
+
+                        for model_name in selected_models:
+
+                            builder = model_builders.get(model_name)
+
+                            if builder is None:
+                                skipped_models.append(model_name)
+                                continue
+
+                            model = builder()
+
+                            model.fit(X_train_dense, y_train)
+
+                            y_pred = model.predict(X_test_dense)
+
+                            trained_models[model_name] = model
+                            predictions_store[model_name] = y_pred
+
+                            if selected_problem_type == "Classification":
+
+                                acc = accuracy_score(y_test, y_pred)
+
+                                results_summary.append({
+                                    "Model": model_name,
+                                    "Accuracy": round(acc, 4)
+                                })
+
+                            else:
+
+                                rmse = np.sqrt(
+                                    mean_squared_error(y_test, y_pred)
+                                )
+                                r2 = r2_score(y_test, y_pred)
+
+                                results_summary.append({
+                                    "Model": model_name,
+                                    "RMSE": round(rmse, 4),
+                                    "R2 Score": round(r2, 4)
+                                })
+
+                        st.session_state.trained_models = trained_models
+                        st.session_state.predictions_store = (
+                            predictions_store
+                        )
+                        st.session_state.y_test = y_test
+                        st.session_state.model_problem_type = (
+                            selected_problem_type
+                        )
+
+                    if skipped_models:
+
+                        st.warning(
+                            "No training implementation available "
+                            "yet for: " + ", ".join(skipped_models)
+                        )
+
+                    if trained_models:
+
+                        st.success(
+                            " Models trained and tested "
+                            "successfully!"
+                        )
+
+                        st.markdown("###  Performance Summary")
+
+                        st.dataframe(
+                            pd.DataFrame(results_summary),
+                            use_container_width=True
+                        )
+
+                    else:
+
+                        st.error(
+                            "None of the selected models could be "
+                            "trained."
+                        )
+
+                except Exception as e:
+
+                    st.error(f"Error during training pipeline: {e}")
+
+            # -------------------------------------------
+            # PREDICTION DIAGRAM (shown after training)
+            # -------------------------------------------
+
+            if st.session_state.trained_models:
+
+                st.divider()
+
+                st.subheader("Prediction Diagram")
+
+                chosen_viz = st.selectbox(
+                    "Select Model to Visualize",
+                    options=list(
+                        st.session_state.trained_models.keys()
+                    ),
+                    key="viz_model_selectbox"
+                )
+
+                y_test_val = st.session_state.y_test
+                y_pred_val = (
+                    st.session_state.predictions_store[chosen_viz]
+                )
+                prob_type_val = st.session_state.model_problem_type
+
+                fig, ax = plt.subplots(figsize=(8, 4.5))
+
+                if prob_type_val == "Regression":
+
+                    ax.scatter(
+                        y_test_val, y_pred_val, alpha=0.7,
+                        color="teal", edgecolors="k"
+                    )
+
+                    min_v = min(min(y_test_val), min(y_pred_val))
+                    max_v = max(max(y_test_val), max(y_pred_val))
+
+                    ax.plot(
+                        [min_v, max_v], [min_v, max_v],
+                        color="red", linestyle="--", lw=2,
+                        label="Ideal Fit"
+                    )
+
+                    ax.set_xlabel("Actual Values")
+                    ax.set_ylabel("Predicted Values")
+                    ax.set_title(
+                        f"Actual vs Predicted — {chosen_viz}"
+                    )
+                    ax.legend()
+
+                else:
+
+                    cm = confusion_matrix(y_test_val, y_pred_val)
+
+                    sns.heatmap(
+                        cm, annot=True, fmt="d", cmap="Blues",
+                        ax=ax
+                    )
+
+                    ax.set_xlabel("Predicted Label")
+                    ax.set_ylabel("True Label")
+                    ax.set_title(
+                        f"Confusion Matrix — {chosen_viz}"
+                    )
+
+                st.pyplot(fig)
+
+                plt.close(fig)
 
 
 # ============================================================
