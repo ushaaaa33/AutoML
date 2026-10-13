@@ -4057,6 +4057,18 @@ def read_uploaded_file(file):
 # LOAD DATASET
 # ============================================================
 
+# Fixed-position slot for one-off upload messages.
+# These messages only exist on the single run that loads a new file.
+# If they were rendered directly, they would push everything below
+# them (including the tab bar) down by one element on that run and
+# remove that offset on the next run. Streamlit identifies the tab
+# bar by its position, so that shift makes it re-mount and fall back
+# to the first tab ("Dataset") on the first click after an upload.
+# st.empty() always occupies exactly one slot, with or without a
+# message inside, so the tab bar keeps the same position on every
+# rerun and the active tab is preserved.
+upload_status = st.empty()
+
 if uploaded_file is not None:
 
     # Load only when a new file is uploaded
@@ -4073,13 +4085,13 @@ if uploaded_file is not None:
 
             if uploaded_df.empty:
 
-                st.error(
+                upload_status.error(
                     "The uploaded dataset is empty."
                 )
 
             elif uploaded_df.shape[1] == 0:
 
-                st.error(
+                upload_status.error(
                     "The dataset has no columns."
                 )
 
@@ -4099,17 +4111,19 @@ if uploaded_file is not None:
 
                 reset_cleaning_state()
 
-                st.success(
-                    "Dataset uploaded successfully!"
-                )
+                with upload_status.container():
 
-                if note:
+                    st.success(
+                        "Dataset uploaded successfully!"
+                    )
 
-                    st.info(note)
+                    if note:
+
+                        st.info(note)
 
         except Exception as e:
 
-            st.error(
+            upload_status.error(
                 f"Could not read the file: {e}"
             )
 
@@ -7388,4 +7402,4 @@ st.divider()
 st.caption(
     "Automated Data Science System | "
     "Python + Pandas + Streamlit"
-) 
+)
