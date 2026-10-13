@@ -5,6 +5,15 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 
 from sklearn.model_selection import train_test_split
+from sklearn.model_selection import GridSearchCV, RandomizedSearchCV
+from sklearn.model_selection import (
+    cross_validate, StratifiedKFold, KFold
+)
+from sklearn.base import clone
+from sklearn.preprocessing import FunctionTransformer
+from sklearn.metrics import (
+    precision_score, recall_score, f1_score, mean_absolute_error
+)
 from sklearn.compose import ColumnTransformer
 from sklearn.pipeline import Pipeline
 from sklearn.impute import SimpleImputer
@@ -137,10 +146,238 @@ if "y_test" not in st.session_state:
 if "model_problem_type" not in st.session_state:
     st.session_state.model_problem_type = None
 
+# Hyperparameter tuning results (best params per tuned model).
+if "best_params_store" not in st.session_state:
+    st.session_state.best_params_store = {}
+
+# Cross-validation / leaderboard data. The training split and the
+# fitted preprocessor are kept so CV can be re-run after training
+# without touching the held-out test set.
+if "cv_X_train" not in st.session_state:
+    st.session_state.cv_X_train = None
+
+if "cv_y_train" not in st.session_state:
+    st.session_state.cv_y_train = None
+
+if "cv_preprocessor" not in st.session_state:
+    st.session_state.cv_preprocessor = None
+
+if "cv_results" not in st.session_state:
+    st.session_state.cv_results = {}
+
+if "cv_config" not in st.session_state:
+    st.session_state.cv_config = None
+
 
 # ============================================================
 # HELPER FUNCTIONS
 # ============================================================
+
+_TREE_ENSEMBLE_GRID = {
+    "n_estimators": [100, 200, 300],
+    "max_depth": [None, 5, 10, 20],
+    "min_samples_split": [2, 5, 10],
+    "min_samples_leaf": [1, 2, 4],
+}
+
+_DECISION_TREE_GRID = {
+    "max_depth": [None, 3, 5, 10, 20],
+    "min_samples_split": [2, 5, 10],
+    "min_samples_leaf": [1, 2, 4],
+}
+
+_GRADIENT_BOOSTING_GRID = {
+    "n_estimators": [50, 100, 200],
+    "learning_rate": [0.01, 0.05, 0.1, 0.2],
+    "max_depth": [2, 3, 5],
+    "subsample": [0.8, 1.0],
+}
+
+_KNN_GRID = {
+    "n_neighbors": [3, 5, 7, 9, 11, 15],
+    "weights": ["uniform", "distance"],
+    "p": [1, 2],
+}
+
+PARAM_GRIDS = {
+    # ---- Classification ----
+    "Random Forest Classifier": _TREE_ENSEMBLE_GRID,
+    "Extra Trees Classifier": _TREE_ENSEMBLE_GRID,
+    "Decision Tree Classifier": {
+        **_DECISION_TREE_GRID,
+        "criterion": ["gini", "entropy"],
+    },
+    "Gradient Boosting Classifier": _GRADIENT_BOOSTING_GRID,
+    "Logistic Regression": {
+        "C": [0.01, 0.1, 1, 10, 100],
+        "class_weight": [None, "balanced"],
+    },
+    "Support Vector Machine (SVM)": {
+        "C": [0.1, 1, 10, 100],
+        "kernel": ["rbf", "linear"],
+        "gamma": ["scale", "auto"],
+    },
+    "K-Nearest Neighbors (KNN)": _KNN_GRID,
+    "Gaussian Naive Bayes": {
+        "var_smoothing": [1e-9, 1e-8, 1e-7, 1e-6, 1e-5],
+    },
+    # ---- Regression ----
+    "Random Forest Regressor": _TREE_ENSEMBLE_GRID,
+    "Extra Trees Regressor": _TREE_ENSEMBLE_GRID,
+    "Decision Tree Regressor": _DECISION_TREE_GRID,
+    "Gradient Boosting Regressor": _GRADIENT_BOOSTING_GRID,
+    "Linear Regression": {
+        "fit_intercept": [True, False],
+    },
+    "Support Vector Regressor (SVR)": {
+        "C": [0.1, 1, 10, 100],
+        "kernel": ["rbf", "linear"],
+        "gamma": ["scale", "auto"],
+        "epsilon": [0.01, 0.1, 0.5],
+    },
+    "Ridge Regression": {
+        "alpha": [0.01, 0.1, 1, 10, 100],
+        "fit_intercept": [True, False],
+    },
+    "Lasso Regression": {
+        "alpha": [0.0001, 0.001, 0.01, 0.1, 1, 10],
+        "fit_intercept": [True, False],
+    },
+    "K-Nearest Neighbors (KNN) Regressor": _KNN_GRID,
+}
+
+
+CLASSIFICATION_METRICS = {
+    "Accuracy": "accuracy",
+    "Precision": "precision_weighted",
+    "Recall": "recall_weighted",
+    "F1 Score": "f1_weighted",
+}
+
+REGRESSION_METRICS = {
+    "R2 Score": "r2",
+    "RMSE": "neg_root_mean_squared_error",
+    "MAE": "neg_mean_absolute_error",
+}
+
+# Metrics where a smaller value is better (used for ranking).
+LOWER_IS_BETTER_METRICS = {"RMSE", "MAE"}
+
+
+def get_metric_map(problem_type):
+
+    """
+    Returns {display name: sklearn scoring string} for the given
+    problem type. The same names are used by the leaderboard and
+    the cross-validation tables so the two always line up.
+    """
+
+    if problem_type == "Classification":
+        return CLASSIFICATION_METRICS
+
+    return REGRESSION_METRICS
+
+
+def compute_test_metrics(problem_type, y_true, y_pred):
+
+    """
+    Test-set metrics for one model, keyed by display name.
+    """
+
+    if problem_type == "Classification":
+
+        return {
+            "Accuracy": accuracy_score(y_true, y_pred),
+            "Precision": precision_score(
+                y_true, y_pred, average="weighted",
+                zero_division=0
+            ),
+            "Recall": recall_score(
+                y_true, y_pred, average="weighted",
+                zero_division=0
+            ),
+            "F1 Score": f1_score(
+                y_true, y_pred, average="weighted",
+                zero_division=0
+            ),
+        }
+
+    return {
+        "R2 Score": r2_score(y_true, y_pred),
+        "RMSE": float(np.sqrt(mean_squared_error(y_true, y_pred))),
+        "MAE": mean_absolute_error(y_true, y_pred),
+    }
+
+
+def _to_dense(data):
+
+    """
+    Densifies sparse output (e.g. from TF-IDF) so every model can
+    be cross-validated, mirroring what the training step does.
+    """
+
+    return data.toarray() if hasattr(data, "toarray") else np.asarray(data)
+
+
+def run_model_cross_validation(
+    model, preprocessor, X, y, problem_type, n_folds
+):
+
+    """
+    K-fold cross-validation for one trained model.
+
+    The preprocessor and the model are cloned and wrapped in a
+    single Pipeline, so imputing / scaling / encoding is re-fit
+    inside every fold (no information leaks from the validation
+    fold). Cloning keeps the model's hyperparameters, so a tuned
+    model is cross-validated with its tuned parameters.
+
+    Returns {"scores": {metric: np.ndarray of per-fold values},
+             "fit_time": mean fit time in seconds}.
+    """
+
+    pipeline = Pipeline([
+        ("preprocessor", clone(preprocessor)),
+        ("to_dense", FunctionTransformer(_to_dense, accept_sparse=True)),
+        ("model", clone(model)),
+    ])
+
+    if problem_type == "Classification":
+        splitter = StratifiedKFold(
+            n_splits=n_folds, shuffle=True, random_state=42
+        )
+    else:
+        splitter = KFold(
+            n_splits=n_folds, shuffle=True, random_state=42
+        )
+
+    metric_map = get_metric_map(problem_type)
+
+    raw = cross_validate(
+        pipeline, X, y,
+        cv=splitter,
+        scoring=dict(metric_map),
+        n_jobs=-1,
+        error_score="raise"
+    )
+
+    scores = {}
+
+    for display_name, scoring_name in metric_map.items():
+
+        values = np.asarray(raw["test_" + display_name], dtype=float)
+
+        # sklearn reports error metrics negated; flip them back.
+        if scoring_name.startswith("neg_"):
+            values = -values
+
+        scores[display_name] = values
+
+    return {
+        "scores": scores,
+        "fit_time": float(np.mean(raw["fit_time"]))
+    }
+
 
 def reset_cleaning_state():
 
@@ -6124,6 +6361,112 @@ if st.session_state.df is not None:
                 )
 
             # -------------------------------------------
+            # HYPERPARAMETER TUNING (optional)
+            # -------------------------------------------
+
+            st.divider()
+
+            st.subheader("Hyperparameter Tuning")
+
+            enable_tuning = st.checkbox(
+                "Enable hyperparameter tuning",
+                value=False,
+                key="enable_tuning_checkbox",
+                help=(
+                    "Searches for the best hyperparameters of each "
+                    "selected model using cross-validation on the "
+                    "training set. The test set is never used for "
+                    "tuning."
+                )
+            )
+
+            tuning_method = "Randomized Search"
+            tuning_cv = 3
+            tuning_n_iter = 10
+            tuning_scoring = None
+
+            if enable_tuning:
+
+                tune_col1, tune_col2 = st.columns(2)
+
+                with tune_col1:
+
+                    tuning_method = st.radio(
+                        "Search Method:",
+                        options=[
+                            "Randomized Search",
+                            "Grid Search"
+                        ],
+                        key="tuning_method_radio",
+                        help=(
+                            "Randomized Search samples a fixed number "
+                            "of combinations (faster). Grid Search "
+                            "tries every combination (slower, "
+                            "exhaustive)."
+                        )
+                    )
+
+                    tuning_cv = st.slider(
+                        "Cross-Validation Folds:",
+                        min_value=2,
+                        max_value=10,
+                        value=3,
+                        key="tuning_cv_slider"
+                    )
+
+                with tune_col2:
+
+                    if selected_problem_type == "Classification":
+                        scoring_options = [
+                            "accuracy",
+                            "f1_weighted",
+                            "precision_weighted",
+                            "recall_weighted"
+                        ]
+                    else:
+                        scoring_options = [
+                            "r2",
+                            "neg_root_mean_squared_error",
+                            "neg_mean_absolute_error"
+                        ]
+
+                    tuning_scoring = st.selectbox(
+                        "Scoring Metric:",
+                        options=scoring_options,
+                        key="tuning_scoring_" + selected_problem_type
+                    )
+
+                    if tuning_method == "Randomized Search":
+
+                        tuning_n_iter = st.slider(
+                            "Number of Random Combinations:",
+                            min_value=5,
+                            max_value=100,
+                            value=10,
+                            step=5,
+                            key="tuning_n_iter_slider"
+                        )
+
+                with st.expander("View search space for selected models"):
+
+                    for m_name in selected_models:
+
+                        grid_preview = PARAM_GRIDS.get(m_name)
+
+                        if grid_preview:
+
+                            st.markdown(f"**{m_name}**")
+                            st.json({
+                                k: [str(v) for v in vals]
+                                for k, vals in grid_preview.items()
+                            })
+
+                st.info(
+                    "Tuning runs a cross-validated search for every "
+                    "selected model, so training will take longer."
+                )
+
+            # -------------------------------------------
             # TRAIN / TEST PIPELINE
             # Uses the target column and problem type
             # resolved above - no re-asking the user.
@@ -6148,6 +6491,8 @@ if st.session_state.df is not None:
                     ):
 
                         X = df.drop(columns=[active_target])
+                        if isinstance(X, pd.Series):
+                            X = X.to_frame()
                         y = df[active_target]
 
                         numeric_cols = X.select_dtypes(
@@ -6314,6 +6659,8 @@ if st.session_state.df is not None:
                         results_summary = []
                         predictions_store = {}
                         skipped_models = []
+                        tuning_results = []
+                        tuning_failures = []
 
                         for model_name in selected_models:
 
@@ -6325,7 +6672,81 @@ if st.session_state.df is not None:
 
                             model = builder()
 
-                            model.fit(X_train_dense, y_train)
+                            if (
+                                enable_tuning
+                                and PARAM_GRIDS.get(model_name)
+                            ):
+
+                                try:
+
+                                    if tuning_method == "Grid Search":
+
+                                        search = GridSearchCV(
+                                            estimator=model,
+                                            param_grid=(
+                                                PARAM_GRIDS[model_name]
+                                            ),
+                                            scoring=tuning_scoring,
+                                            cv=tuning_cv,
+                                            n_jobs=-1
+                                        )
+
+                                    else:
+
+                                        search = RandomizedSearchCV(
+                                            estimator=model,
+                                            param_distributions=(
+                                                PARAM_GRIDS[model_name]
+                                            ),
+                                            n_iter=tuning_n_iter,
+                                            scoring=tuning_scoring,
+                                            cv=tuning_cv,
+                                            n_jobs=-1,
+                                            random_state=42
+                                        )
+
+                                    search.fit(X_train_dense, y_train)
+
+                                    # best_estimator_ is already
+                                    # refit on the full training set.
+                                    model = search.best_estimator_
+
+                                    best_cv_score = search.best_score_
+
+                                    if str(tuning_scoring).startswith(
+                                        "neg_"
+                                    ):
+                                        best_cv_score = -best_cv_score
+
+                                    tuning_results.append({
+                                        "Model": model_name,
+                                        "Best CV Score": round(
+                                            best_cv_score, 4
+                                        ),
+                                        "Best Parameters": str(
+                                            search.best_params_
+                                        )
+                                    })
+
+                                    st.session_state.best_params_store[
+                                        model_name
+                                    ] = search.best_params_
+
+                                except Exception as tune_error:
+
+                                    tuning_failures.append(
+                                        f"{model_name}: {tune_error}"
+                                    )
+
+                                    model = builder()
+
+                                    model.fit(
+                                        X_train_dense, y_train
+                                    )
+
+                            else:
+
+                                model.fit(X_train_dense, y_train)
 
                             y_pred = model.predict(X_test_dense)
 
@@ -6359,6 +6780,11 @@ if st.session_state.df is not None:
                             predictions_store
                         )
                         st.session_state.y_test = y_test
+                        st.session_state.cv_X_train = X_train
+                        st.session_state.cv_y_train = y_train
+                        st.session_state.cv_preprocessor = preprocessor
+                        st.session_state.cv_results = {}
+                        st.session_state.cv_config = None
                         st.session_state.model_problem_type = (
                             selected_problem_type
                         )
@@ -6383,6 +6809,28 @@ if st.session_state.df is not None:
                             pd.DataFrame(results_summary),
                             use_container_width=True
                         )
+
+                        if tuning_results:
+
+                            st.markdown(
+                                "###  Best Hyperparameters "
+                                f"({tuning_method}, {tuning_cv}-fold CV, "
+                                f"scoring: {tuning_scoring})"
+                            )
+
+                            st.dataframe(
+                                pd.DataFrame(tuning_results),
+                                use_container_width=True
+                            )
+
+                        if tuning_failures:
+
+                            st.warning(
+                                "Tuning failed for the models below, "
+                                "so they were trained with default "
+                                "parameters instead:\n\n"
+                                + "\n\n".join(tuning_failures)
+                            )
 
                     else:
 
@@ -6463,6 +6911,432 @@ if st.session_state.df is not None:
 
                 plt.close(fig)
 
+            # -------------------------------------------
+            # CROSS-VALIDATION
+            # Runs on the training split only; the test set
+            # stays untouched.
+            # -------------------------------------------
+
+            if st.session_state.trained_models:
+
+                st.divider()
+
+                st.subheader("Cross-Validation")
+
+                cv_problem_type = st.session_state.model_problem_type
+                cv_metric_map = get_metric_map(cv_problem_type)
+                cv_trained_names = list(
+                    st.session_state.trained_models.keys()
+                )
+
+                cv_col1, cv_col2 = st.columns([1, 2])
+
+                with cv_col1:
+
+                    cv_folds = st.slider(
+                        "Number of Folds (K):",
+                        min_value=2,
+                        max_value=10,
+                        value=5,
+                        key="cv_folds_slider",
+                        help=(
+                            "The training data is split into K parts. "
+                            "Each model is trained K times, each time "
+                            "validating on a different part."
+                        )
+                    )
+
+                with cv_col2:
+
+                    cv_selected_models = st.multiselect(
+                        "Models to cross-validate:",
+                        options=cv_trained_names,
+                        default=cv_trained_names
+                    )
+
+                run_cv_clicked = st.button(
+                    " Run Cross-Validation",
+                    type="primary",
+                    key="run_cv_btn",
+                    disabled=not cv_selected_models
+                )
+
+                if run_cv_clicked:
+
+                    X_cv = st.session_state.cv_X_train
+                    y_cv = st.session_state.cv_y_train
+                    prep_cv = st.session_state.cv_preprocessor
+
+                    if X_cv is None or y_cv is None or prep_cv is None:
+
+                        st.error(
+                            "Training data not found. Please run the "
+                            "Train-Test pipeline again."
+                        )
+
+                    else:
+
+                        if cv_problem_type == "Classification":
+                            max_folds = int(
+                                pd.Series(y_cv).value_counts().min()
+                            )
+                            fold_limit_msg = (
+                                "The smallest class in the training "
+                                f"data has only {max_folds} sample(s), "
+                                "so K cannot be larger than that."
+                            )
+                        else:
+                            max_folds = len(y_cv)
+                            fold_limit_msg = (
+                                "K cannot be larger than the number "
+                                "of training rows."
+                            )
+
+                        if cv_folds > max_folds:
+
+                            st.error(
+                                f"Cannot use K = {cv_folds}. "
+                                + fold_limit_msg
+                                + " Lower the number of folds."
+                            )
+
+                        else:
+
+                            new_cv_results = {}
+                            cv_failures = []
+
+                            cv_progress = st.progress(
+                                0.0, text="Starting cross-validation..."
+                            )
+
+                            for cv_idx, cv_name in enumerate(
+                                cv_selected_models
+                            ):
+
+                                cv_progress.progress(
+                                    cv_idx / len(cv_selected_models),
+                                    text=f"Cross-validating {cv_name}..."
+                                )
+
+                                try:
+
+                                    new_cv_results[cv_name] = (
+                                        run_model_cross_validation(
+                                            st.session_state
+                                            .trained_models[cv_name],
+                                            prep_cv, X_cv, y_cv,
+                                            cv_problem_type, cv_folds
+                                        )
+                                    )
+
+                                except Exception as cv_error:
+
+                                    cv_failures.append(
+                                        f"{cv_name}: {cv_error}"
+                                    )
+
+                            cv_progress.empty()
+
+                            st.session_state.cv_results = new_cv_results
+                            st.session_state.cv_config = {
+                                "folds": cv_folds,
+                                "problem_type": cv_problem_type
+                            }
+
+                            if cv_failures:
+
+                                st.warning(
+                                    "Cross-validation failed for:\n\n"
+                                    + "\n\n".join(cv_failures)
+                                )
+
+                cv_config = st.session_state.cv_config
+                cv_results = st.session_state.cv_results
+
+                cv_available = bool(
+                    cv_results
+                    and cv_config
+                    and cv_config["problem_type"] == cv_problem_type
+                )
+
+                if cv_available:
+
+                    st.markdown(
+                        f"###  Cross-Validation Results "
+                        f"({cv_config['folds']}-fold)"
+                    )
+
+                    cv_rows = []
+
+                    for cv_name, cv_res in cv_results.items():
+
+                        cv_row = {"Model": cv_name}
+
+                        for metric_name in cv_metric_map:
+
+                            fold_vals = cv_res["scores"][metric_name]
+
+                            cv_row[metric_name] = (
+                                f"{fold_vals.mean():.4f} "
+                                f"\u00b1 {fold_vals.std():.4f}"
+                            )
+
+                        cv_row["Avg Fit Time (s)"] = round(
+                            cv_res["fit_time"], 3
+                        )
+
+                        cv_rows.append(cv_row)
+
+                    st.dataframe(
+                        pd.DataFrame(cv_rows),
+                        use_container_width=True,
+                        hide_index=True
+                    )
+
+                    st.caption(
+                        "Values are mean \u00b1 standard deviation "
+                        "across folds. A small standard deviation "
+                        "means the model performs consistently."
+                    )
+
+                    plot_metric = st.selectbox(
+                        "Metric to plot (fold-by-fold):",
+                        options=list(cv_metric_map.keys()),
+                        key="cv_plot_metric_" + cv_problem_type
+                    )
+
+                    fig, ax = plt.subplots(
+                        figsize=(8, max(3.5, 0.55 * len(cv_results)))
+                    )
+
+                    box_df = pd.DataFrame([
+                        {"Model": n, plot_metric: v}
+                        for n, res in cv_results.items()
+                        for v in res["scores"][plot_metric]
+                    ])
+
+                    sns.boxplot(
+                        data=box_df,
+                        x=plot_metric,
+                        y="Model",
+                        color="lightseagreen",
+                        ax=ax
+                    )
+
+                    ax.set_title(
+                        f"{plot_metric} across "
+                        f"{cv_config['folds']} folds"
+                    )
+
+                    st.pyplot(fig)
+
+                    plt.close(fig)
+
+            # -------------------------------------------
+            # MODEL COMPARISON & LEADERBOARD
+            # -------------------------------------------
+
+            if st.session_state.trained_models:
+
+                st.divider()
+
+                st.subheader("Model Comparison & Leaderboard")
+
+                lb_problem_type = st.session_state.model_problem_type
+                lb_metric_map = get_metric_map(lb_problem_type)
+                lb_metric_names = list(lb_metric_map.keys())
+
+                lb_col1, lb_col2 = st.columns(2)
+
+                with lb_col1:
+
+                    rank_metric = st.selectbox(
+                        "Rank models by:",
+                        options=lb_metric_names,
+                        key="lb_rank_metric_" + lb_problem_type
+                    )
+
+                with lb_col2:
+
+                    basis_options = ["Test Set"]
+
+                    if cv_available:
+                        basis_options.append("Cross-Validation")
+
+                    rank_basis = st.radio(
+                        "Ranking basis:",
+                        options=basis_options,
+                        horizontal=True,
+                        key="lb_rank_basis_" + str(len(basis_options)),
+                        help=(
+                            "Test Set uses the held-out 20% split. "
+                            "Cross-Validation uses the mean score "
+                            "across folds (run it above first)."
+                        )
+                    )
+
+                lb_rows = []
+
+                for lb_name in st.session_state.trained_models:
+
+                    lb_metrics = compute_test_metrics(
+                        lb_problem_type,
+                        st.session_state.y_test,
+                        st.session_state.predictions_store[lb_name]
+                    )
+
+                    lb_row = {"Model": lb_name}
+                    lb_row.update(lb_metrics)
+
+                    if cv_available:
+
+                        cv_entry = cv_results.get(lb_name)
+
+                        if cv_entry is not None:
+                            cv_vals = cv_entry["scores"][rank_metric]
+                            lb_row[f"CV {rank_metric} (mean)"] = (
+                                float(cv_vals.mean())
+                            )
+                            lb_row[f"CV {rank_metric} (std)"] = (
+                                float(cv_vals.std())
+                            )
+                        else:
+                            lb_row[f"CV {rank_metric} (mean)"] = np.nan
+                            lb_row[f"CV {rank_metric} (std)"] = np.nan
+
+                    lb_rows.append(lb_row)
+
+                leaderboard = pd.DataFrame(lb_rows)
+
+                if rank_basis == "Cross-Validation":
+                    sort_col = f"CV {rank_metric} (mean)"
+                else:
+                    sort_col = rank_metric
+
+                leaderboard = leaderboard.sort_values(
+                    by=sort_col,
+                    ascending=(rank_metric in LOWER_IS_BETTER_METRICS),
+                    na_position="last"
+                ).reset_index(drop=True)
+
+                leaderboard.insert(
+                    0, "Rank", range(1, len(leaderboard) + 1)
+                )
+
+                top_row = leaderboard.iloc[0]
+
+                st.success(
+                    f"Best model by {rank_metric} "
+                    f"({rank_basis}): **{top_row['Model']}** "
+                    f"({top_row[sort_col]:.4f})"
+                )
+
+                number_cols = [
+                    c for c in leaderboard.columns
+                    if c not in ("Rank", "Model")
+                ]
+
+                best_style = (
+                    "background-color: #1f7a4d; color: white; "
+                    "font-weight: bold"
+                )
+
+                styled_lb = leaderboard.style.format(
+                    {c: "{:.4f}" for c in number_cols},
+                    na_rep="-"
+                )
+
+                higher_cols = [
+                    c for c in number_cols
+                    if c not in LOWER_IS_BETTER_METRICS
+                    and not c.endswith("(std)")
+                    and not any(
+                        c == f"CV {m} (mean)"
+                        for m in LOWER_IS_BETTER_METRICS
+                    )
+                ]
+
+                lower_cols = [
+                    c for c in number_cols
+                    if c in LOWER_IS_BETTER_METRICS
+                    or any(
+                        c == f"CV {m} (mean)"
+                        for m in LOWER_IS_BETTER_METRICS
+                    )
+                    or c.endswith("(std)")
+                ]
+
+                if higher_cols:
+                    styled_lb = styled_lb.highlight_max(
+                        subset=higher_cols, props=best_style
+                    )
+
+                if lower_cols:
+                    styled_lb = styled_lb.highlight_min(
+                        subset=lower_cols, props=best_style
+                    )
+
+                st.dataframe(
+                    styled_lb,
+                    use_container_width=True,
+                    hide_index=True
+                )
+
+                st.caption(
+                    "Green cells mark the best value in each column "
+                    "(highest for Accuracy / Precision / Recall / F1 / "
+                    "R2, lowest for RMSE / MAE / CV std)."
+                )
+
+                # ---- comparison chart ----
+
+                chart_df = leaderboard.dropna(subset=[sort_col])
+
+                fig, ax = plt.subplots(
+                    figsize=(8, max(3.5, 0.55 * len(chart_df)))
+                )
+
+                err_values = None
+
+                if rank_basis == "Cross-Validation":
+                    err_values = chart_df[
+                        f"CV {rank_metric} (std)"
+                    ].values
+
+                bars = ax.barh(
+                    chart_df["Model"],
+                    chart_df[sort_col],
+                    xerr=err_values,
+                    color="teal",
+                    edgecolor="k",
+                    capsize=3
+                )
+
+                ax.invert_yaxis()
+                ax.set_xlabel(f"{rank_metric} ({rank_basis})")
+                ax.set_title(f"Model Comparison — {rank_metric}")
+
+                for bar, val in zip(bars, chart_df[sort_col]):
+                    ax.text(
+                        bar.get_width(),
+                        bar.get_y() + bar.get_height() / 2,
+                        f" {val:.3f}",
+                        va="center",
+                        fontsize=8
+                    )
+
+                st.pyplot(fig)
+
+                plt.close(fig)
+
+                st.download_button(
+                    " Download Leaderboard (CSV)",
+                    data=leaderboard.to_csv(index=False).encode("utf-8"),
+                    file_name="model_leaderboard.csv",
+                    mime="text/csv",
+                    key="download_leaderboard_btn"
+                )
+
 
 # ============================================================
 # NO DATA MESSAGE
@@ -6514,4 +7388,4 @@ st.divider()
 st.caption(
     "Automated Data Science System | "
     "Python + Pandas + Streamlit"
-)
+) 
