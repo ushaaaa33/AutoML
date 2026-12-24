@@ -150,6 +150,15 @@ if "model_problem_type" not in st.session_state:
 if "best_params_store" not in st.session_state:
     st.session_state.best_params_store = {}
 
+# Preprocessed held-out test features, kept so trained models can be
+# tuned and re-scored after the Train-Test pipeline has run.
+if "X_test_dense" not in st.session_state:
+    st.session_state.X_test_dense = None
+
+# Post-training tuning outcomes per model (before vs tuned scores).
+if "tuning_outcomes" not in st.session_state:
+    st.session_state.tuning_outcomes = {}
+
 # Cross-validation / leaderboard data. The training split and the
 # fitted preprocessor are kept so CV can be re-run after training
 # without touching the held-out test set.
@@ -6375,112 +6384,6 @@ if st.session_state.df is not None:
                 )
 
             # -------------------------------------------
-            # HYPERPARAMETER TUNING (optional)
-            # -------------------------------------------
-
-            st.divider()
-
-            st.subheader("Hyperparameter Tuning")
-
-            enable_tuning = st.checkbox(
-                "Enable hyperparameter tuning",
-                value=False,
-                key="enable_tuning_checkbox",
-                help=(
-                    "Searches for the best hyperparameters of each "
-                    "selected model using cross-validation on the "
-                    "training set. The test set is never used for "
-                    "tuning."
-                )
-            )
-
-            tuning_method = "Randomized Search"
-            tuning_cv = 3
-            tuning_n_iter = 10
-            tuning_scoring = None
-
-            if enable_tuning:
-
-                tune_col1, tune_col2 = st.columns(2)
-
-                with tune_col1:
-
-                    tuning_method = st.radio(
-                        "Search Method:",
-                        options=[
-                            "Randomized Search",
-                            "Grid Search"
-                        ],
-                        key="tuning_method_radio",
-                        help=(
-                            "Randomized Search samples a fixed number "
-                            "of combinations (faster). Grid Search "
-                            "tries every combination (slower, "
-                            "exhaustive)."
-                        )
-                    )
-
-                    tuning_cv = st.slider(
-                        "Cross-Validation Folds:",
-                        min_value=2,
-                        max_value=10,
-                        value=3,
-                        key="tuning_cv_slider"
-                    )
-
-                with tune_col2:
-
-                    if selected_problem_type == "Classification":
-                        scoring_options = [
-                            "accuracy",
-                            "f1_weighted",
-                            "precision_weighted",
-                            "recall_weighted"
-                        ]
-                    else:
-                        scoring_options = [
-                            "r2",
-                            "neg_root_mean_squared_error",
-                            "neg_mean_absolute_error"
-                        ]
-
-                    tuning_scoring = st.selectbox(
-                        "Scoring Metric:",
-                        options=scoring_options,
-                        key="tuning_scoring_" + selected_problem_type
-                    )
-
-                    if tuning_method == "Randomized Search":
-
-                        tuning_n_iter = st.slider(
-                            "Number of Random Combinations:",
-                            min_value=5,
-                            max_value=100,
-                            value=10,
-                            step=5,
-                            key="tuning_n_iter_slider"
-                        )
-
-                with st.expander("View search space for selected models"):
-
-                    for m_name in selected_models:
-
-                        grid_preview = PARAM_GRIDS.get(m_name)
-
-                        if grid_preview:
-
-                            st.markdown(f"**{m_name}**")
-                            st.json({
-                                k: [str(v) for v in vals]
-                                for k, vals in grid_preview.items()
-                            })
-
-                st.info(
-                    "Tuning runs a cross-validated search for every "
-                    "selected model, so training will take longer."
-                )
-
-            # -------------------------------------------
             # TRAIN / TEST PIPELINE
             # Uses the target column and problem type
             # resolved above - no re-asking the user.
@@ -6673,8 +6576,6 @@ if st.session_state.df is not None:
                         results_summary = []
                         predictions_store = {}
                         skipped_models = []
-                        tuning_results = []
-                        tuning_failures = []
 
                         for model_name in selected_models:
 
@@ -6686,81 +6587,7 @@ if st.session_state.df is not None:
 
                             model = builder()
 
-                            if (
-                                enable_tuning
-                                and PARAM_GRIDS.get(model_name)
-                            ):
-
-                                try:
-
-                                    if tuning_method == "Grid Search":
-
-                                        search = GridSearchCV(
-                                            estimator=model,
-                                            param_grid=(
-                                                PARAM_GRIDS[model_name]
-                                            ),
-                                            scoring=tuning_scoring,
-                                            cv=tuning_cv,
-                                            n_jobs=-1
-                                        )
-
-                                    else:
-
-                                        search = RandomizedSearchCV(
-                                            estimator=model,
-                                            param_distributions=(
-                                                PARAM_GRIDS[model_name]
-                                            ),
-                                            n_iter=tuning_n_iter,
-                                            scoring=tuning_scoring,
-                                            cv=tuning_cv,
-                                            n_jobs=-1,
-                                            random_state=42
-                                        )
-
-                                    search.fit(X_train_dense, y_train)
-
-                                    # best_estimator_ is already
-                                    # refit on the full training set.
-                                    model = search.best_estimator_
-
-                                    best_cv_score = search.best_score_
-
-                                    if str(tuning_scoring).startswith(
-                                        "neg_"
-                                    ):
-                                        best_cv_score = -best_cv_score
-
-                                    tuning_results.append({
-                                        "Model": model_name,
-                                        "Best CV Score": round(
-                                            best_cv_score, 4
-                                        ),
-                                        "Best Parameters": str(
-                                            search.best_params_
-                                        )
-                                    })
-
-                                    st.session_state.best_params_store[
-                                        model_name
-                                    ] = search.best_params_
-
-                                except Exception as tune_error:
-
-                                    tuning_failures.append(
-                                        f"{model_name}: {tune_error}"
-                                    )
-
-                                    model = builder()
-
-                                    model.fit(
-                                        X_train_dense, y_train
-                                    )
-
-                            else:
-
-                                model.fit(X_train_dense, y_train)
+                            model.fit(X_train_dense, y_train)
 
                             y_pred = model.predict(X_test_dense)
 
@@ -6797,6 +6624,9 @@ if st.session_state.df is not None:
                         st.session_state.cv_X_train = X_train
                         st.session_state.cv_y_train = y_train
                         st.session_state.cv_preprocessor = preprocessor
+                        st.session_state.X_test_dense = X_test_dense
+                        st.session_state.best_params_store = {}
+                        st.session_state.tuning_outcomes = {}
                         st.session_state.cv_results = {}
                         st.session_state.cv_config = None
                         st.session_state.model_problem_type = (
@@ -6824,27 +6654,10 @@ if st.session_state.df is not None:
                             use_container_width=True
                         )
 
-                        if tuning_results:
-
-                            st.markdown(
-                                "###  Best Hyperparameters "
-                                f"({tuning_method}, {tuning_cv}-fold CV, "
-                                f"scoring: {tuning_scoring})"
-                            )
-
-                            st.dataframe(
-                                pd.DataFrame(tuning_results),
-                                use_container_width=True
-                            )
-
-                        if tuning_failures:
-
-                            st.warning(
-                                "Tuning failed for the models below, "
-                                "so they were trained with default "
-                                "parameters instead:\n\n"
-                                + "\n\n".join(tuning_failures)
-                            )
+                        st.info(
+                            "Next: use the **Hyperparameter Tuning** "
+                            "section below to improve these models."
+                        )
 
                     else:
 
@@ -6856,6 +6669,417 @@ if st.session_state.df is not None:
                 except Exception as e:
 
                     st.error(f"Error during training pipeline: {e}")
+
+            # -------------------------------------------
+            # HYPERPARAMETER TUNING (after training)
+            # Tunes the already-trained models using the
+            # training split only. The test set is used just
+            # to report the before / after comparison.
+            # -------------------------------------------
+
+            if st.session_state.trained_models:
+
+                st.divider()
+
+                st.subheader("Hyperparameter Tuning")
+
+                st.caption(
+                    "Search for better hyperparameters for the models "
+                    "trained above. The search uses cross-validation on "
+                    "the training split only; the test set is only used "
+                    "to show how each model changed."
+                )
+
+                tune_problem_type = st.session_state.model_problem_type
+
+                tunable_models = [
+                    name
+                    for name in st.session_state.trained_models
+                    if PARAM_GRIDS.get(name)
+                ]
+
+                if not tunable_models:
+
+                    st.info(
+                        "None of the trained models have a tunable "
+                        "search space."
+                    )
+
+                else:
+
+                    # Drop selections left over from an earlier run
+                    # whose models no longer exist.
+                    if "tune_models_multiselect" not in st.session_state:
+                        st.session_state.tune_models_multiselect = (
+                            list(tunable_models)
+                        )
+                    else:
+                        st.session_state.tune_models_multiselect = [
+                            m
+                            for m in st.session_state.tune_models_multiselect
+                            if m in tunable_models
+                        ]
+
+                    tune_selected = st.multiselect(
+                        "Models to tune:",
+                        options=tunable_models,
+                        key="tune_models_multiselect"
+                    )
+
+                    tune_col1, tune_col2 = st.columns(2)
+
+                    with tune_col1:
+
+                        tune_method = st.radio(
+                            "Search Method:",
+                            options=[
+                                "Randomized Search",
+                                "Grid Search"
+                            ],
+                            key="post_tuning_method_radio",
+                            help=(
+                                "Randomized Search tries a fixed number "
+                                "of random combinations (faster). Grid "
+                                "Search tries every combination "
+                                "(slower, exhaustive)."
+                            )
+                        )
+
+                        tune_cv = st.slider(
+                            "Cross-Validation Folds:",
+                            min_value=2,
+                            max_value=10,
+                            value=3,
+                            key="post_tuning_cv_slider"
+                        )
+
+                    with tune_col2:
+
+                        tune_metric_map = get_metric_map(
+                            tune_problem_type
+                        )
+
+                        tune_metric_name = st.selectbox(
+                            "Scoring Metric:",
+                            options=list(tune_metric_map.keys()),
+                            key="post_tuning_scoring_" + tune_problem_type
+                        )
+
+                        tune_scoring = tune_metric_map[tune_metric_name]
+
+                        tune_n_iter = 10
+
+                        if tune_method == "Randomized Search":
+
+                            tune_n_iter = st.slider(
+                                "Number of Random Combinations:",
+                                min_value=5,
+                                max_value=100,
+                                value=10,
+                                step=5,
+                                key="post_tuning_n_iter_slider"
+                            )
+
+                    # Rough size of the search, so long runs are not
+                    # a surprise.
+                    total_fits = 0
+
+                    for m_name in tune_selected:
+
+                        combos = int(np.prod([
+                            len(v) for v in PARAM_GRIDS[m_name].values()
+                        ]))
+
+                        if tune_method == "Randomized Search":
+                            combos = min(combos, tune_n_iter)
+
+                        total_fits += combos * tune_cv
+
+                    if tune_selected:
+
+                        st.caption(
+                            f"About {total_fits} model fits "
+                            f"({tune_method.lower()}, {tune_cv}-fold CV). "
+                            "More models, folds or combinations take "
+                            "longer."
+                        )
+
+                    with st.expander("View search space for selected models"):
+
+                        for m_name in tune_selected:
+
+                            st.markdown(f"**{m_name}**")
+                            st.json({
+                                k: [str(v) for v in vals]
+                                for k, vals in PARAM_GRIDS[m_name].items()
+                            })
+
+                    run_tuning = st.button(
+                        " Run Hyperparameter Tuning",
+                        type="primary",
+                        key="run_tuning_btn",
+                        disabled=not tune_selected
+                    )
+
+                    if run_tuning:
+
+                        X_tune_raw = st.session_state.cv_X_train
+                        y_tune = st.session_state.cv_y_train
+                        tune_prep = st.session_state.cv_preprocessor
+                        X_test_tune = st.session_state.X_test_dense
+
+                        if (
+                            X_tune_raw is None
+                            or y_tune is None
+                            or tune_prep is None
+                            or X_test_tune is None
+                        ):
+
+                            st.error(
+                                "Training data not found. Please run "
+                                "the Train-Test pipeline again."
+                            )
+
+                        else:
+
+                            X_tune = _to_dense(
+                                tune_prep.transform(X_tune_raw)
+                            )
+
+                            new_outcomes = dict(
+                                st.session_state.tuning_outcomes
+                            )
+
+                            tune_failures = []
+
+                            tune_progress = st.progress(0.0)
+
+                            for t_idx, t_name in enumerate(
+                                tune_selected, start=1
+                            ):
+
+                                tune_progress.progress(
+                                    (t_idx - 1) / len(tune_selected),
+                                    text=f"Tuning {t_name}..."
+                                )
+
+                                try:
+
+                                    base_estimator = clone(
+                                        st.session_state
+                                        .trained_models[t_name]
+                                    )
+
+                                    if tune_method == "Grid Search":
+
+                                        search = GridSearchCV(
+                                            estimator=base_estimator,
+                                            param_grid=PARAM_GRIDS[t_name],
+                                            scoring=tune_scoring,
+                                            cv=tune_cv,
+                                            n_jobs=-1
+                                        )
+
+                                    else:
+
+                                        search = RandomizedSearchCV(
+                                            estimator=base_estimator,
+                                            param_distributions=(
+                                                PARAM_GRIDS[t_name]
+                                            ),
+                                            n_iter=min(
+                                                tune_n_iter,
+                                                int(np.prod([
+                                                    len(v) for v in
+                                                    PARAM_GRIDS[t_name]
+                                                    .values()
+                                                ]))
+                                            ),
+                                            scoring=tune_scoring,
+                                            cv=tune_cv,
+                                            n_jobs=-1,
+                                            random_state=42
+                                        )
+
+                                    search.fit(X_tune, y_tune)
+
+                                    # best_estimator_ is already refit
+                                    # on the full training split.
+                                    tuned_model = search.best_estimator_
+
+                                    tuned_pred = tuned_model.predict(
+                                        X_test_tune
+                                    )
+
+                                    best_cv_score = search.best_score_
+
+                                    if str(tune_scoring).startswith("neg_"):
+                                        best_cv_score = -best_cv_score
+
+                                    new_outcomes[t_name] = {
+                                        "best_params": search.best_params_,
+                                        "best_cv_score": float(
+                                            best_cv_score
+                                        ),
+                                        "scoring": tune_metric_name,
+                                        "before": compute_test_metrics(
+                                            tune_problem_type,
+                                            st.session_state.y_test,
+                                            st.session_state
+                                            .predictions_store[t_name]
+                                        ),
+                                        "after": compute_test_metrics(
+                                            tune_problem_type,
+                                            st.session_state.y_test,
+                                            tuned_pred
+                                        ),
+                                        "tuned_model": tuned_model,
+                                        "tuned_pred": tuned_pred,
+                                        "applied": False,
+                                    }
+
+                                except Exception as tune_error:
+
+                                    tune_failures.append(
+                                        f"{t_name}: {tune_error}"
+                                    )
+
+                            tune_progress.empty()
+
+                            st.session_state.tuning_outcomes = new_outcomes
+
+                            # Offer the improved models by default.
+                            st.session_state.pop(
+                                "apply_tuned_multiselect", None
+                            )
+
+                            if tune_failures:
+
+                                st.warning(
+                                    "Tuning failed for the models below "
+                                    "(they were left unchanged):\n\n"
+                                    + "\n\n".join(tune_failures)
+                                )
+
+                    # ---- Results (kept across reruns) ----
+
+                    tune_outcomes = {
+                        n: o
+                        for n, o in st.session_state.tuning_outcomes.items()
+                        if n in st.session_state.trained_models
+                    }
+
+                    if tune_outcomes:
+
+                        st.markdown("#### Tuning Results")
+
+                        if tune_problem_type == "Classification":
+                            tune_show_metrics = ["Accuracy", "F1 Score"]
+                        else:
+                            tune_show_metrics = ["R2 Score", "RMSE"]
+
+                        tune_rows = []
+
+                        for n, o in tune_outcomes.items():
+
+                            row = {"Model": n}
+
+                            for mt in tune_show_metrics:
+
+                                row[f"{mt} (before)"] = round(
+                                    o["before"][mt], 4
+                                )
+                                row[f"{mt} (tuned)"] = round(
+                                    o["after"][mt], 4
+                                )
+
+                            row[f"Best CV {o['scoring']}"] = round(
+                                o["best_cv_score"], 4
+                            )
+                            row["Best Parameters"] = str(o["best_params"])
+                            row["Status"] = (
+                                "Applied" if o["applied"] else "Not applied"
+                            )
+
+                            tune_rows.append(row)
+
+                        st.dataframe(
+                            pd.DataFrame(tune_rows),
+                            width="stretch"
+                        )
+
+                        pending_models = [
+                            n for n, o in tune_outcomes.items()
+                            if not o["applied"]
+                        ]
+
+                        if pending_models:
+
+                            primary_metric = tune_show_metrics[0]
+
+                            if "apply_tuned_multiselect" not in (
+                                st.session_state
+                            ):
+                                st.session_state.apply_tuned_multiselect = [
+                                    n for n in pending_models
+                                    if tune_outcomes[n]["after"][
+                                        primary_metric
+                                    ] > tune_outcomes[n]["before"][
+                                        primary_metric
+                                    ]
+                                ]
+                            else:
+                                st.session_state.apply_tuned_multiselect = [
+                                    n
+                                    for n in (
+                                        st.session_state
+                                        .apply_tuned_multiselect
+                                    )
+                                    if n in pending_models
+                                ]
+
+                            st.caption(
+                                "Applying a tuned model replaces the "
+                                "current one, so the Prediction Diagram, "
+                                "Cross-Validation and Leaderboard below "
+                                "use the tuned version. Models that "
+                                f"improved {primary_metric} are "
+                                "pre-selected."
+                            )
+
+                            apply_choice = st.multiselect(
+                                "Use the tuned version of:",
+                                options=pending_models,
+                                key="apply_tuned_multiselect"
+                            )
+
+                            if st.button(
+                                "Apply Selected Tuned Models",
+                                key="apply_tuned_btn",
+                                disabled=not apply_choice
+                            ):
+
+                                for n in apply_choice:
+
+                                    o = st.session_state.tuning_outcomes[n]
+
+                                    st.session_state.trained_models[n] = (
+                                        o["tuned_model"]
+                                    )
+                                    st.session_state.predictions_store[n] = (
+                                        o["tuned_pred"]
+                                    )
+                                    st.session_state.best_params_store[n] = (
+                                        o["best_params"]
+                                    )
+                                    o["applied"] = True
+
+                                # Models changed, so earlier CV scores
+                                # no longer match them.
+                                st.session_state.cv_results = {}
+                                st.session_state.cv_config = None
+
+                                st.rerun()
 
             # -------------------------------------------
             # PREDICTION DIAGRAM (shown after training)
